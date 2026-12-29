@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""
+Packs external .AEX programs into an APKG boot bundle (LBA 800..1823)
+so Aether-x86 can execute apps outside kernel.bin even on BIOS USB pendrives.
+"""
+import os
+import struct
+import sys
+
+APKG_MAGIC = 0x474B5041  # "APKG"
+AEX_MAGIC = 0x31584541   # "AEX1"
+MAX_ENTRIES = 14
+HDR_SIZE = 16 + MAX_ENTRIES * 32  # 464 bytes
+MAX_BUNDLE_BYTES = 512 * 1024
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        print("Usage: mkapkg.py <out_apkg.bin> <app1.aex> [app2.aex ...]", file=sys.stderr)
+        sys.exit(1)
+
+    out_path = sys.argv[1]
+    inputs = sys.argv[2:]
+    if len(inputs) > MAX_ENTRIES:
+        print(f"Too many .AEX files (max {MAX_ENTRIES})", file=sys.stderr)
+        sys.exit(1)
+
+    payloads = bytearray()
+    entries_meta = []
+    offset = HDR_SIZE
+
+    for inp in inputs:
+        raw = bytearray(open(inp, "rb").read())
+        if len(raw) < 64 or struct.unpack_from("<I", raw, 0)[0] != AEX_MAGIC:
+            print(f"Invalid .AEX binary: {inp}", file=sys.stderr)
+            sys.exit(1)
+        # Patch exact file_size into aex_hdr_t.file_size (offset 16)
+        struct.pack_into("<I", raw, 16, len(raw))
+        with open(inp, "wb") as wf:
+            wf.write(raw)
+
+        name = os.path.basename(inp).upper()[:15].encode("ascii")
+        entries_meta.append((name, offset, len(raw)))
+        payloads.extend(raw)
+        pad = (16 - (len(raw) % 16)) % 16
+        if pad:
+            payloads.extend(b"\x00" * pad)
+            offset += pad
+        offset += len(raw)
+
+    total_bytes = HDR_SIZE + len(payloads)
+    if total_bytes > MAX_BUNDLE_BYTES:
+        print(f"APKG bundle exceeds 512 KB cap ({total_bytes} bytes)", file=sys.stderr)
+        sys.exit(1)
+
+    hdr = bytearray(HDR_SIZE)
+    struct.pack_into("<IIII", hdr, 0, APKG_MAGIC, len(entries_meta), total_bytes, 0)
+    for idx, (name, off, sz) in enumerate(entries_meta):
+        base = 16 + idx * 32
+        hdr[base:base + len(name)] = name
+        struct.pack_into("<IIII", hdr, base + 16, off, sz, 0, 0)
+
+    with open(out_path, "wb") as out_f:
+        out_f.write(hdr)
+        out_f.write(payloads)
+
+    print(f"APKG bundle: {len(entries_meta)} app(s), {total_bytes} bytes (max {MAX_BUNDLE_BYTES})")
+
+
+if __name__ == "__main__":
+    main()

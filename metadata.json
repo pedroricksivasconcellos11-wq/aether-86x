@@ -1,0 +1,6 @@
+{
+  "name": "Aether-x86 Studio",
+  "description": "Emulador x86 ao vivo, editor de código-fonte C/Assembly e compilador interativo para o sistema operacional Aether-x86 (Presario C700).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

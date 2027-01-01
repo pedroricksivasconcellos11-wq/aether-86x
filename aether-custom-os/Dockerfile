@@ -3,7 +3,7 @@ FROM debian:bookworm
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates squashfs-tools grub-pc-bin grub-efi-amd64-bin \
-    xorriso mtools dosfstools cpio gzip zstd busybox-static \
+    xorriso mtools dosfstools cpio gzip xz-utils zstd busybox-static \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /aether-custom-os

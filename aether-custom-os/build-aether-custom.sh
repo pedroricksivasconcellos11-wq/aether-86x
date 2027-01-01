@@ -45,10 +45,11 @@ chroot "$ROOTFS" /bin/sh -c '
     iw \
     wpa_supplicant \
     wireless-tools \
-    rfkill \
-    linux-firmware-ath \
+    util-linux-misc \
+    linux-firmware-ath9k_htc \
+    linux-firmware-ath10k \
     linux-firmware-rtw88 \
-    linux-firmware-iwlwifi \
+    linux-firmware-intel \
     linux-firmware-brcm \
     xorg-server \
     xf86-video-fbdev \
@@ -65,7 +66,7 @@ chroot "$ROOTFS" /bin/sh -c '
     libx11-dev \
     linux-headers \
     bash
-  apk add --no-cache linux-firmware-rtl_nic linux-firmware-rtl8192 linux-firmware-rtl8xxxu linux-firmware-other || true
+  apk add --no-cache linux-firmware-ath11k linux-firmware-ath12k linux-firmware-cypress linux-firmware-rtl_nic linux-firmware-rtl8192 linux-firmware-rtl8xxxu linux-firmware-other || true
 '
 
 # Pacotes multimidia opcionais (nao interrompem build se ausentes no repo)
@@ -138,12 +139,20 @@ KVER="$(ls -1 "$ROOTFS/lib/modules" | head -n 1)"
 mkdir -p "$INITRD_DIR/lib/modules/$KVER"
 cp -a "$ROOTFS/lib/modules/$KVER/kernel" "$INITRD_DIR/lib/modules/$KVER/" || true
 cp -a "$ROOTFS/lib/modules/$KVER/modules."* "$INITRD_DIR/lib/modules/$KVER/" || true
-# Garante compatibilidade caso o kernel use modulos .ko.zst com busybox-static modprobe
+# Garante compatibilidade caso o kernel use modulos .ko.zst ou .ko.xz com busybox-static modprobe
 if find "$INITRD_DIR/lib/modules/$KVER" -name '*.ko.zst' -print -quit | grep -q .; then
   find "$INITRD_DIR/lib/modules/$KVER" -name '*.ko.zst' -exec zstd -dq --rm {} +
   for mfile in "$INITRD_DIR/lib/modules/$KVER"/modules.dep "$INITRD_DIR/lib/modules/$KVER"/modules.builtin*; do
     [ -f "$mfile" ] && sed -i 's/\.ko\.zst/.ko/g' "$mfile" || true
   done
+  rm -f "$INITRD_DIR/lib/modules/$KVER"/modules.*.bin
+fi
+if find "$INITRD_DIR/lib/modules/$KVER" -name '*.ko.xz' -print -quit | grep -q .; then
+  find "$INITRD_DIR/lib/modules/$KVER" -name '*.ko.xz' -exec xz -dq {} +
+  for mfile in "$INITRD_DIR/lib/modules/$KVER"/modules.dep "$INITRD_DIR/lib/modules/$KVER"/modules.builtin*; do
+    [ -f "$mfile" ] && sed -i 's/\.ko\.xz/.ko/g' "$mfile" || true
+  done
+  rm -f "$INITRD_DIR/lib/modules/$KVER"/modules.*.bin
 fi
 
 cat > "$INITRD_DIR/init" <<'EOF'

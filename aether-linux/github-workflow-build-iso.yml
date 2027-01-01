@@ -8,6 +8,9 @@ on:
       - 'aether-linux/**'
       - '.github/workflows/build-aether-linux-iso.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build-iso:
     runs-on: ubuntu-latest
@@ -23,9 +26,28 @@ jobs:
           docker run --rm --privileged -v "$(pwd)/out:/out" aether-linux-builder
           ls -lh out/
 
-      - name: Publicar ISO para download
+      - name: Publicar ISO permanente em GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ISO="out/aether-linux-wine-amd64.iso"
+          if [ ! -f "$ISO" ]; then
+            echo "ISO nao encontrada!"
+            exit 1
+          fi
+          gh release view aether-latest >/dev/null 2>&1 || \
+            gh release create aether-latest --title "Aether OS (Linux + Wine)" \
+              --notes "ISO bootavel BIOS + UEFI64 do seu Aether OS com Wine 32/64 e drivers Wi-Fi do Compaq C700."
+          SIZE=$(stat -c%s "$ISO")
+          if [ "$SIZE" -lt 2100000000 ]; then
+            gh release upload aether-latest "$ISO" --clobber
+          else
+            echo "ISO maior que 2GB ($SIZE bytes); publicando apenas como Artifact."
+          fi
+
+      - name: Publicar ISO como Artifact (backup)
         uses: actions/upload-artifact@v7
         with:
           name: aether-linux-wine-amd64-iso
           path: out/aether-linux-wine-amd64.iso
-          retention-days: 14
+          retention-days: 30

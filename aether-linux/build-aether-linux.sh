@@ -9,33 +9,48 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   exit 1
 fi
 
+# Resolver SCRIPT_DIR ANTES de qualquer cd!
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${WORK_DIR:-$(pwd)/build-work}"
 OUT_ISO="${OUT_ISO:-$(pwd)/aether-linux-wine-amd64.iso}"
 
-echo "[1/5] Instalando ferramentas de build (live-build)..."
+echo "[1/5] Instalando ferramentas de build (live-build + keyring Debian)..."
+export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends live-build debootstrap xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools
+apt-get install -y --no-install-recommends \
+  live-build debootstrap debian-archive-keyring xorriso squashfs-tools \
+  grub-pc-bin grub-efi-amd64-bin mtools dosfstools ca-certificates
 
 mkdir -p "$WORK_DIR"
 cd "$WORK_DIR"
 rm -rf config auto local .build binary chroot
 
-echo "[2/5] Configurando Debian 12 (main contrib non-free non-free-firmware) + amd64/i386..."
+echo "[2/5] Configurando Debian 12 Bookworm (BIOS + UEFI64, main contrib non-free non-free-firmware)..."
 lb config \
+  --mode debian \
   --distribution bookworm \
   --architecture amd64 \
-  --architectures amd64 \
+  --linux-flavours amd64 \
   --archive-areas "main contrib non-free non-free-firmware" \
+  --mirror-bootstrap "http://deb.debian.org/debian/" \
+  --mirror-chroot "http://deb.debian.org/debian/" \
+  --mirror-binary "http://deb.debian.org/debian/" \
+  --mirror-chroot-security "http://security.debian.org/debian-security/" \
+  --mirror-binary-security "http://security.debian.org/debian-security/" \
+  --keyring-packages debian-archive-keyring \
   --binary-images iso-hybrid \
+  --bootloaders "syslinux,grub-efi" \
   --bootappend-live "boot=live components quiet splash locales=pt_BR.UTF-8 keyboard-layouts=br" \
   --iso-application "Aether OS Linux + Wine" \
   --iso-volume "AETHER_WINE" \
   --debian-installer false \
-  --memtest none
+  --memtest none \
+  --apt-recommends false \
+  --apt-indices false
 
-mkdir -p config/package-lists config/hooks/live config/includes.chroot/usr/local/bin \
-         config/includes.chroot/usr/share/applications \
-         config/includes.chroot/etc/xdg/autostart
+mkdir -p config/package-lists config/hooks/live \
+         config/includes.chroot/usr/local/bin \
+         config/includes.chroot/usr/share/applications
 
 echo "[3/5] Definindo pacotes (Kernel + Wi-Fi C700 + Wine32/64 + Navegador + DOOM)..."
 cat > config/package-lists/aether.list.chroot <<'EOF'
@@ -45,7 +60,7 @@ systemd-sysv
 sudo
 locales
 # Wi-Fi e Rede reais (Compaq C700 Atheros AR5007EG/AR2425, Broadcom, Realtek, Intel)
-firmware-linux
+firmware-linux-free
 firmware-linux-nonfree
 firmware-atheros
 firmware-realtek
@@ -59,6 +74,7 @@ rfkill
 # Interface grafica leve (estilo Aether Aero 7)
 xorg
 lightdm
+lightdm-gtk-greeter
 xfce4
 xfce4-goodies
 arc-theme
@@ -84,30 +100,25 @@ vlc
 zenity
 curl
 wget
-git
 EOF
 
-echo "[4/5] Configurando multiarch i386 (wine32 + dxvk) e atalho automatico de .EXE..."
+echo "[4/5] Configurando multiarch i386 (wine32 + Vulkan) e atalho automatico de .EXE..."
 cat > config/hooks/live/010-aether-wine.hook.chroot <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 dpkg --add-architecture i386
 apt-get update
 apt-get install -y --no-install-recommends wine32:i386 libgl1-mesa-dri:i386 mesa-vulkan-drivers mesa-vulkan-drivers:i386 || true
-# Habilita NetworkManager e garante firmware Wi-Fi livre de bloqueio
 systemctl enable NetworkManager || true
-# Cria usuario live 'aether'
 if ! id aether >/dev/null 2>&1; then
   useradd -m -s /bin/bash -G sudo,audio,video,netdev,plugdev aether
   echo "aether:aether" | chpasswd
 fi
-# Ativa idioma pt_BR
 sed -i 's/^# *pt_BR.UTF-8/pt_BR.UTF-8/' /etc/locale.gen || true
 locale-gen || true
 EOF
 chmod +x config/hooks/live/010-aether-wine.hook.chroot
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cp "$SCRIPT_DIR/aether-exe-launch.sh" config/includes.chroot/usr/local/bin/aether-exe-launch
 chmod +x config/includes.chroot/usr/local/bin/aether-exe-launch
 
@@ -128,6 +139,7 @@ lb build
 
 ISO_BUILT="$(ls -1 live-image-*.hybrid.iso 2>/dev/null | head -n 1 || true)"
 if [[ -n "$ISO_BUILT" && -f "$ISO_BUILT" ]]; then
+  mkdir -p "$(dirname "$OUT_ISO")"
   mv "$ISO_BUILT" "$OUT_ISO"
   echo "=============================================================="
   echo "SUCESSO! ISO gerada em: $OUT_ISO"

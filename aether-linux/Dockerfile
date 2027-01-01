@@ -1,7 +1,10 @@
 FROM debian:bookworm
 
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    live-build debootstrap xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools ca-certificates \
+    live-build debootstrap debian-archive-keyring xorriso squashfs-tools \
+    grub-pc-bin grub-efi-amd64-bin mtools dosfstools syslinux-common \
+    syslinux-utils isolinux ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /aether-linux

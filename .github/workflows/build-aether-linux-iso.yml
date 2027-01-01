@@ -6,6 +6,7 @@ on:
     branches: [ main, master ]
     paths:
       - 'aether-linux/**'
+      - '.github/workflows/build-aether-linux-iso.yml'
 
 jobs:
   build-iso:
@@ -15,16 +16,11 @@ jobs:
       - name: Baixar codigo
         uses: actions/checkout@v4
 
-      - name: Instalar dependencias de build (live-build / xorriso)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends live-build debootstrap xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools
-
-      - name: Gerar ISO Aether Linux + Wine (BIOS + UEFI64)
+      - name: Compilar ISO em container Debian 12 oficial
         run: |
           mkdir -p out
-          chmod +x aether-linux/build-aether-linux.sh aether-linux/aether-exe-launch.sh
-          sudo OUT_ISO="$(pwd)/out/aether-linux-wine-amd64.iso" bash aether-linux/build-aether-linux.sh
+          docker build -t aether-linux-builder ./aether-linux
+          docker run --rm --privileged -v "$(pwd)/out:/out" aether-linux-builder
           ls -lh out/
 
       - name: Publicar ISO para download

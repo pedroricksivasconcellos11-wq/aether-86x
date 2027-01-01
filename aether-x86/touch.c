@@ -439,7 +439,7 @@ void touch_init(int screen_w, int screen_h) {
 void touch_poll(void) {
     if (!g_ti.ready || g_ti.chip == TOUCH_NONE) return;
     uint32_t now = timer_get_ms();
-    if ((now - g_last_poll_ms) < 12U) return;
+    if ((now - g_last_poll_ms) < 8U) return;
     g_last_poll_ms = now;
 
     int b = (int)g_ti.active_bus_idx;

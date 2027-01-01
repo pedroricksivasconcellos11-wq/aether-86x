@@ -104,6 +104,18 @@ typedef struct {
     uint8_t  i2c_count;
     uint8_t  sdio_count;
 
+    /* NVIDIA GeForce GTX 550 Ti (Fermi GF116, 10DE:1244) & Desktop Profile */
+    bool     gpu_nv_ok;
+    bool     nv_hdmi_audio;
+    bool     clarkdale_pc;
+    uint16_t nv_did;
+    uint32_t nv_bar0;
+    uint32_t nv_bar1;
+    uint32_t nv_boot0;
+    uint32_t nv_vram_mb;
+    uint32_t nv_temp_c;
+    char     nv_name[36];
+
     /* Firmware mode (UEFI GPT 32/64-bit vs BIOS Legacy) */
     bool     uefi_boot;
     uint8_t  uefi_arch;

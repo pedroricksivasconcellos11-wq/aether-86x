@@ -384,12 +384,12 @@ static void setup_gop(EFI_BOOT_SERVICES *bs, boot_vbe_t *out_vbe) {
         return;
     }
 
-    /* Choose 1024x768 32bpp first; else closest landscape >= 800x600 (CCE TF74W panel compatibility);
-     * otherwise keep current active UEFI GOP mode. */
+    /* Choose 1024x768 32bpp first; else closest landscape (1024x600 TF74W, 1280x800, 800x600,
+     * 1366x768, 1600x900, 1920x1080) up to 10 MB; otherwise keep current active UEFI GOP mode. */
     uint32_t best_mode = gop->Mode->Mode;
     int best_score = -1;
     uint32_t max_modes = gop->Mode->MaxMode;
-    if (max_modes > 64U) max_modes = 64U;
+    if (max_modes > 128U) max_modes = 128U;
 
     for (uint32_t m = 0; m < max_modes; m++) {
         EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
@@ -399,13 +399,16 @@ static void setup_gop(EFI_BOOT_SERVICES *bs, boot_vbe_t *out_vbe) {
         uint32_t w = info->HorizontalResolution;
         uint32_t h = info->VerticalResolution;
         if (w < 640U || h < 480U) continue;
-        if ((uint64_t)w * (uint64_t)h * 4ULL > 5ULL * 1024ULL * 1024ULL) continue;
+        if ((uint64_t)w * (uint64_t)h * 4ULL > 10ULL * 1024ULL * 1024ULL) continue;
+        if (info->PixelsPerScanLine * 4U > 65535U || info->PixelsPerScanLine < w) continue;
 
         int score = 10;
         if (w == 1024U && h == 768U) score = 1000;
         else if (w == 1024U && h == 600U) score = 800; /* CCE TF74W native panel */
+        else if (w == 1280U && (h == 800U || h == 720U)) score = 740;
         else if (w == 800U && h == 600U) score = 700;
-        else if (w > h && w >= 800U) score = 400;
+        else if (w > h && (uint64_t)w * (uint64_t)h * 4ULL <= 6ULL * 1024ULL * 1024ULL) score = 450;
+        else if (w > h && w >= 800U) score = 250;
 
         if (score > best_score) {
             best_score = score;
@@ -423,10 +426,15 @@ static void setup_gop(EFI_BOOT_SERVICES *bs, boot_vbe_t *out_vbe) {
     }
 
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = gop->Mode->Info;
+    uint32_t pitch_bytes = mi->PixelsPerScanLine * 4U;
+    if (mi->HorizontalResolution < 640U || mi->VerticalResolution < 480U ||
+        pitch_bytes == 0U || pitch_bytes > 65535U) {
+        return;
+    }
     out_vbe->magic   = 0x56424531U; /* "VBE1" */
     out_vbe->width   = (uint16_t)mi->HorizontalResolution;
     out_vbe->height  = (uint16_t)mi->VerticalResolution;
-    out_vbe->pitch   = (uint16_t)(mi->PixelsPerScanLine * 4U);
+    out_vbe->pitch   = (uint16_t)pitch_bytes;
     out_vbe->bpp     = 32;
     out_vbe->mode    = (uint16_t)gop->Mode->Mode;
     out_vbe->fb_phys = (uint32_t)gop->Mode->FrameBufferBase;
@@ -469,7 +477,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     void *k_buf = NULL;
     uint32_t k_len = 0;
-    if (read_esp_file(bs, root, u"\\AETHER\\KERNEL.BIN", 393216U, &k_buf, &k_len) != EFI_SUCCESS || k_len < 1024U) {
+    if (read_esp_file(bs, root, u"\\AETHER\\KERNEL.BIN", 786432U, &k_buf, &k_len) != EFI_SUCCESS || k_len < 1024U) {
         efi_puts(SystemTable, u"[ERRO] \\AETHER\\KERNEL.BIN nao encontrado na ESP GPT.\r\n");
         root->Close(root);
         return 1U;

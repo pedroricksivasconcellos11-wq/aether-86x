@@ -15,7 +15,7 @@ import struct
 import sys
 import zlib
 
-SECTOR_LBA = 1910
+SECTOR_LBA = 2710
 DEFAULT_URL = b"http://10.0.2.2:3000/ota/manifest.txt"
 
 def main():

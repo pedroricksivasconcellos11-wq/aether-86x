@@ -7,7 +7,7 @@ import os
 import struct
 import sys
 
-PART_LBA = 2048
+PART_LBA = 4096
 PART_SECS = 67584
 BYTES_PER_SEC = 512
 SEC_PER_CLUS = 1
@@ -77,6 +77,7 @@ def main() -> None:
 
     next_clus = 3
     clusters: dict[int, bytearray] = {ROOT_CLUS: bytearray(512)}
+    dir_chains: dict[int, list[int]] = {ROOT_CLUS: [ROOT_CLUS]}
 
     def alloc_bytes(raw: bytes) -> tuple[int, int]:
         nonlocal next_clus
@@ -111,15 +112,26 @@ def main() -> None:
         blk[0:32] = make_dirent(".", 0x10, c, 0)
         blk[32:64] = make_dirent("..", 0x10, 0 if parent_clus == ROOT_CLUS else parent_clus, 0)
         clusters[c] = blk
+        dir_chains[c] = [c]
         return c
 
     def add_dirent(dir_clus: int, ent: bytes) -> None:
-        blk = clusters[dir_clus]
-        for off in range(0, 512, 32):
-            if blk[off] == 0:
-                blk[off:off + 32] = ent
-                return
-        raise RuntimeError("Root/subdir test seed exceeded 1 sector")
+        nonlocal next_clus
+        chain = dir_chains[dir_clus]
+        for dc in chain:
+            blk = clusters[dc]
+            for off in range(0, 512, 32):
+                if blk[off] == 0:
+                    blk[off:off + 32] = ent
+                    return
+        new_dc = next_clus
+        next_clus += 1
+        struct.pack_into("<I", fat, chain[-1] * 4, new_dc)
+        struct.pack_into("<I", fat, new_dc * 4, EOC)
+        blk = bytearray(512)
+        blk[0:32] = ent
+        clusters[new_dc] = blk
+        chain.append(new_dc)
 
     # Seed root files & directories
     readme_txt = (
@@ -151,7 +163,7 @@ def main() -> None:
             f for f in os.listdir(videos_dir)
             if os.path.isfile(os.path.join(videos_dir, f))
             and f.upper().endswith((".AEV", ".BMP"))
-        )[:14]
+        )
         if media_files:
             vid_clus = alloc_dir(ROOT_CLUS)
             add_dirent(ROOT_CLUS, make_dirent("VIDEOS", 0x10, vid_clus, 0))
@@ -169,7 +181,7 @@ def main() -> None:
             f for f in os.listdir(apps_dir)
             if os.path.isfile(os.path.join(apps_dir, f))
             and f.upper().endswith(".AEX")
-        )[:14]
+        )
         if app_files:
             app_clus = alloc_dir(ROOT_CLUS)
             add_dirent(ROOT_CLUS, make_dirent("APPS", 0x10, app_clus, 0))
@@ -179,6 +191,64 @@ def main() -> None:
                     raw_bytes = af.read()
                 c, sz = alloc_bytes(raw_bytes)
                 add_dirent(app_clus, make_dirent(fname, 0x20, c, sz))
+
+    # Seed /DOOM directory with genuine PureDOOM binary + DOOM1.WAD (4.1 MB)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    doom_dir = os.path.join(base_dir, "doom_data")
+    if os.path.isdir(doom_dir):
+        doom_files = sorted(
+            f for f in os.listdir(doom_dir)
+            if os.path.isfile(os.path.join(doom_dir, f))
+            and f.upper().endswith((".AEX", ".WAD"))
+        )
+        if doom_files:
+            d_clus = alloc_dir(ROOT_CLUS)
+            add_dirent(ROOT_CLUS, make_dirent("DOOM", 0x10, d_clus, 0))
+            for fname in doom_files:
+                fpath = os.path.join(doom_dir, fname)
+                with open(fpath, "rb") as df:
+                    raw_bytes = df.read()
+                c, sz = alloc_bytes(raw_bytes)
+                add_dirent(d_clus, make_dirent(fname, 0x20, c, sz))
+                print(f"  FAT32 /DOOM/{fname.upper()}: {sz} bytes")
+
+    # Seed /BIN directory with real freestanding ELF32 executables (Phase 9)
+    bin_elf_dir = os.path.join(base_dir, "bin_elf")
+    if os.path.isdir(bin_elf_dir):
+        elf_files = sorted(
+            f for f in os.listdir(bin_elf_dir)
+            if os.path.isfile(os.path.join(bin_elf_dir, f))
+            and f.upper().endswith(".ELF")
+        )
+        if elf_files:
+            b_clus = alloc_dir(ROOT_CLUS)
+            add_dirent(ROOT_CLUS, make_dirent("BIN", 0x10, b_clus, 0))
+            for fname in elf_files:
+                fpath = os.path.join(bin_elf_dir, fname)
+                with open(fpath, "rb") as ef:
+                    raw_bytes = ef.read()
+                c, sz = alloc_bytes(raw_bytes)
+                add_dirent(b_clus, make_dirent(fname, 0x20, c, sz))
+                print(f"  FAT32 /BIN/{fname.upper()}: {sz} bytes")
+
+    # Seed /FW directory with real Linux firmware RTW8821C.BIN (139 KB)
+    fw_dir = os.path.join(base_dir, "fw")
+    if os.path.isdir(fw_dir):
+        fw_files = sorted(
+            f for f in os.listdir(fw_dir)
+            if os.path.isfile(os.path.join(fw_dir, f))
+            and f.upper().endswith(".BIN")
+        )
+        if fw_files:
+            f_clus = alloc_dir(ROOT_CLUS)
+            add_dirent(ROOT_CLUS, make_dirent("FW", 0x10, f_clus, 0))
+            for fname in fw_files:
+                fpath = os.path.join(fw_dir, fname)
+                with open(fpath, "rb") as ff:
+                    raw_bytes = ff.read()
+                c, sz = alloc_bytes(raw_bytes)
+                add_dirent(f_clus, make_dirent(fname, 0x20, c, sz))
+                print(f"  FAT32 /FW/{fname.upper()}: {sz} bytes")
 
     total_data_clusters = (PART_SECS - DATA_START_SEC) // SEC_PER_CLUS
     free_clusters = total_data_clusters - (next_clus - 2)

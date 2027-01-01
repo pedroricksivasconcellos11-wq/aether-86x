@@ -11,7 +11,7 @@
 #include "string.h"
 
 #define STACK_CANARY    0xDEADC0DEU
-#define QUANTUM_TICKS   5U /* 50 ms at 100 Hz */
+#define QUANTUM_TICKS   (PIT_HZ / 20U) /* ~50 ms quantum */
 
 typedef struct {
     int          pid;

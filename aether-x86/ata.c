@@ -4,20 +4,13 @@
  */
 #include "ata.h"
 #include "io.h"
+#include "pci.h"
 #include "string.h"
 
 static ata_drive_info_t g_ata[ATA_MAX_DRIVES];
 static int g_ata_count = 0;
 static atapi_drive_info_t g_atapi[ATA_MAX_DRIVES];
 static int g_atapi_count = 0;
-
-static uint16_t ata_io_base(uint8_t ch) {
-    return ch == 0 ? 0x1F0U : 0x170U;
-}
-
-static uint16_t ata_ctrl_base(uint8_t ch) {
-    return ch == 0 ? 0x3F6U : 0x376U;
-}
 
 static void ata_400ns_delay(uint16_t ctrl) {
     (void)inb(ctrl);
@@ -60,9 +53,18 @@ static void ata_extract_model(const uint16_t *id, char *dst) {
     while (mi > 0 && dst[mi - 1] == ' ') dst[--mi] = '\0';
 }
 
-static void ata_probe_slot(uint8_t ch, uint8_t drv) {
-    uint16_t io   = ata_io_base(ch);
-    uint16_t ctrl = ata_ctrl_base(ch);
+static bool ata_port_already_seen(uint16_t io, uint8_t drv) {
+    for (int i = 0; i < g_ata_count; i++) {
+        if (g_ata[i].present && g_ata[i].io_base == io && g_ata[i].drive == drv) return true;
+    }
+    for (int i = 0; i < g_atapi_count; i++) {
+        if (g_atapi[i].present && g_atapi[i].io_base == io && g_atapi[i].drive == drv) return true;
+    }
+    return false;
+}
+
+static void ata_probe_port(uint8_t ch, uint16_t io, uint16_t ctrl, uint8_t drv) {
+    if (io == 0U || ctrl == 0U || ata_port_already_seen(io, drv)) return;
 
     /* Disable ATA interrupts (nIEN = 1) */
     outb(ctrl, 0x02U);
@@ -95,9 +97,11 @@ static void ata_probe_slot(uint8_t ch, uint8_t drv) {
         for (int i = 0; i < 256; i++) id[i] = inw(io);
         atapi_drive_info_t *od = &g_atapi[g_atapi_count++];
         memset(od, 0, sizeof(*od));
-        od->present = true;
-        od->channel = ch;
-        od->drive   = drv;
+        od->present   = true;
+        od->channel   = ch;
+        od->drive     = drv;
+        od->io_base   = io;
+        od->ctrl_base = ctrl;
         ata_extract_model(id, od->model);
         if (!od->model[0]) k_strcpy(od->model, "ATAPI CD/DVD-RW");
         return;
@@ -123,6 +127,8 @@ static void ata_probe_slot(uint8_t ch, uint8_t drv) {
     info->removable = (id[0] & 0x0080U) != 0;
     info->channel   = ch;
     info->drive     = drv;
+    info->io_base   = io;
+    info->ctrl_base = ctrl;
     info->sectors28 = secs;
 
     ata_extract_model(id, info->model);
@@ -136,9 +142,55 @@ void ata_init(void) {
     memset(g_atapi, 0, sizeof(g_atapi));
     g_ata_count = 0;
     g_atapi_count = 0;
+
+    /* 1. Legacy Primary / Secondary IDE ports */
+    static const uint16_t leg_io[2]   = { 0x1F0U, 0x170U };
+    static const uint16_t leg_ctrl[2] = { 0x3F6U, 0x376U };
     for (uint8_t ch = 0; ch < 2; ch++) {
         for (uint8_t drv = 0; drv < 2; drv++) {
-            ata_probe_slot(ch, drv);
+            ata_probe_port(ch, leg_io[ch], leg_ctrl[ch], drv);
+        }
+    }
+
+    /* 2. PCI Native IDE controllers (Intel H55 / ICH / SATA Legacy-Native IDE) */
+    uint8_t next_ch = 2U;
+    int pcnt = pci_get_count();
+    for (int i = 0; i < pcnt; i++) {
+        const pci_device_t *dev = pci_get_device(i);
+        if (!dev || dev->class_code != 0x01U || dev->subclass != 0x01U) continue;
+        /* Only probe BAR0..BAR3 when the channel is actually in PCI Native mode */
+        bool prim_native = (dev->prog_if & 0x01U) != 0U;
+        bool sec_native  = (dev->prog_if & 0x04U) != 0U;
+        if (!prim_native && !sec_native) continue;
+
+        uint16_t p_io = 0U, p_ctrl = 0U;
+        if (prim_native) {
+            uint32_t raw0 = dev->bar[0];
+            uint32_t raw1 = dev->bar[1];
+            if (raw0 != 0xFFFFFFFFU && raw1 != 0xFFFFFFFFU &&
+                (raw0 & 1U) != 0U && (raw1 & 1U) != 0U) {
+                uint16_t io   = (uint16_t)(raw0 & ~3U);
+                uint16_t ctrl = (uint16_t)((raw1 & ~3U) + 2U);
+                if (io != 0U && ctrl != 2U && io != 0x1F0U && io != 0x170U) {
+                    p_io = io;
+                    p_ctrl = ctrl;
+                    for (uint8_t drv = 0; drv < 2; drv++) ata_probe_port(next_ch, p_io, p_ctrl, drv);
+                    next_ch++;
+                }
+            }
+        }
+        if (sec_native) {
+            uint32_t raw2 = dev->bar[2];
+            uint32_t raw3 = dev->bar[3];
+            if (raw2 != 0xFFFFFFFFU && raw3 != 0xFFFFFFFFU &&
+                (raw2 & 1U) != 0U && (raw3 & 1U) != 0U) {
+                uint16_t io   = (uint16_t)(raw2 & ~3U);
+                uint16_t ctrl = (uint16_t)((raw3 & ~3U) + 2U);
+                if (io != 0U && ctrl != 2U && io != 0x170U && io != 0x1F0U && io != p_io) {
+                    for (uint8_t drv = 0; drv < 2; drv++) ata_probe_port(next_ch, io, ctrl, drv);
+                    next_ch++;
+                }
+            }
         }
     }
 }
@@ -164,8 +216,8 @@ const atapi_drive_info_t *atapi_get_info(int idx) {
 bool atapi_eject(int idx) {
     if (idx < 0 || idx >= g_atapi_count || !g_atapi[idx].present) return false;
     const atapi_drive_info_t *od = &g_atapi[idx];
-    uint16_t io   = ata_io_base(od->channel);
-    uint16_t ctrl = ata_ctrl_base(od->channel);
+    uint16_t io   = od->io_base;
+    uint16_t ctrl = od->ctrl_base;
 
     uint32_t irq = irq_save();
     outb(ctrl, 0x02U);
@@ -188,8 +240,8 @@ bool atapi_eject(int idx) {
 }
 
 static bool ata_select_lba28(const ata_drive_info_t *d, uint32_t lba, uint8_t count, uint8_t cmd) {
-    uint16_t io   = ata_io_base(d->channel);
-    uint16_t ctrl = ata_ctrl_base(d->channel);
+    uint16_t io   = d->io_base;
+    uint16_t ctrl = d->ctrl_base;
     outb(ctrl, 0x02U);
     if (!ata_wait_not_bsy(io, 300000U)) return false;
 
@@ -216,7 +268,7 @@ bool ata_read_sectors(int idx, uint32_t lba, uint8_t count, void *buf) {
         return false;
     }
 
-    uint16_t io = ata_io_base(d->channel);
+    uint16_t io = d->io_base;
     uint16_t *dst = (uint16_t *)buf;
     for (uint8_t s = 0; s < count; s++) {
         if (!ata_wait_drq_or_err(io, 400000U)) {
@@ -226,7 +278,7 @@ bool ata_read_sectors(int idx, uint32_t lba, uint8_t count, void *buf) {
         for (int w = 0; w < 256; w++) {
             dst[(uint32_t)s * 256U + (uint32_t)w] = inw(io);
         }
-        ata_400ns_delay(ata_ctrl_base(d->channel));
+        ata_400ns_delay(d->ctrl_base);
     }
     irq_restore(irq);
     return true;
@@ -244,7 +296,7 @@ bool ata_write_sectors(int idx, uint32_t lba, uint8_t count, const void *buf) {
         return false;
     }
 
-    uint16_t io = ata_io_base(d->channel);
+    uint16_t io = d->io_base;
     const uint16_t *src = (const uint16_t *)buf;
     for (uint8_t s = 0; s < count; s++) {
         if (!ata_wait_drq_or_err(io, 400000U)) {
@@ -254,7 +306,7 @@ bool ata_write_sectors(int idx, uint32_t lba, uint8_t count, const void *buf) {
         for (int w = 0; w < 256; w++) {
             outw(io, src[(uint32_t)s * 256U + (uint32_t)w]);
         }
-        ata_400ns_delay(ata_ctrl_base(d->channel));
+        ata_400ns_delay(d->ctrl_base);
     }
 
     /* Flush drive write cache */

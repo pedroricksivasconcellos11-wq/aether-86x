@@ -17,6 +17,11 @@ static volatile bool g_left_pressed  = false;
 static volatile bool g_left_released = false;
 static volatile bool g_right_pressed = false;
 static volatile int  g_wheel_accum   = 0;
+static volatile int  g_raw_dx        = 0;
+static volatile int  g_raw_dy        = 0;
+static volatile bool g_pointer_lock  = false;
+static volatile int  g_lock_x        = 512;
+static volatile int  g_lock_y        = 384;
 
 static uint8_t  g_pkt[4];
 static uint8_t  g_idx = 0;
@@ -26,6 +31,7 @@ static bool     g_is_synaptics = false;
 static uint16_t g_syn_ver = 0;
 static bool     g_active    = false;
 static bool     g_touch_seen = false;
+static bool     g_usb_hid_seen = false;
 static int      g_sensitivity_tenth = 25; /* 2.5x default speed + dynamic acceleration */
 
 void mouse_set_sensitivity_tenths(int tenths) {
@@ -51,6 +57,7 @@ int mouse_get_sensitivity(void) {
 }
 
 const char *mouse_get_device_desc(void) {
+    if (g_usb_hid_seen) return "Mouse USB HID (2.4GHz / Sem Fio)";
     if (g_touch_seen) return "Touchscreen I2C + USB HID (Absoluto)";
     if (g_is_synaptics) return "Synaptics Touchpad PS/2 (2.5x)";
     return g_has_wheel ? "PS/2 + Touchpad + USB HID (Wheel 2.5x)" : "PS/2 + Touchpad + USB HID (2.5x)";
@@ -60,6 +67,9 @@ bool mouse_is_synaptics(void) { return g_is_synaptics; }
 uint16_t mouse_synaptics_ver(void) { return g_syn_ver; }
 
 void mouse_handle_usb_hid_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+    g_usb_hid_seen = true;
+    g_active = true;
+
     int adx = dx < 0 ? -dx : dx;
     int ady = dy < 0 ? -dy : dy;
     int scale = g_sensitivity_tenth;
@@ -72,14 +82,22 @@ void mouse_handle_usb_hid_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t w
     int mdx = ((int)dx * scale) / 10;
     int mdy = ((int)dy * scale) / 10;
 
-    int nx = g_x + mdx;
-    int ny = g_y + mdy;
-    if (nx < 0) nx = 0;
-    if (ny < 0) ny = 0;
-    if (nx >= g_max_w) nx = g_max_w - 1;
-    if (ny >= g_max_h) ny = g_max_h - 1;
-    g_x = nx;
-    g_y = ny;
+    uint32_t irq = irq_save();
+    g_raw_dx += mdx;
+    g_raw_dy += mdy;
+    if (g_pointer_lock) {
+        g_x = g_lock_x;
+        g_y = g_lock_y;
+    } else {
+        int nx = g_x + mdx;
+        int ny = g_y + mdy;
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (nx >= g_max_w) nx = g_max_w - 1;
+        if (ny >= g_max_h) ny = g_max_h - 1;
+        g_x = nx;
+        g_y = ny;
+    }
 
     bool new_l = (buttons & 0x01U) != 0;
     bool new_r = (buttons & 0x02U) != 0;
@@ -92,6 +110,7 @@ void mouse_handle_usb_hid_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t w
     if (wheel != 0) {
         g_wheel_accum += wheel;
     }
+    irq_restore(irq);
 }
 
 void mouse_handle_touch_abs(int abs_x, int abs_y, bool touching) {
@@ -187,14 +206,21 @@ void mouse_handle_byte(uint8_t b) {
     dx = (dx * scale) / 10;
     dy = (dy * scale) / 10;
 
-    int nx = g_x + dx;
-    int ny = g_y - dy;
-    if (nx < 0) nx = 0;
-    if (ny < 0) ny = 0;
-    if (nx >= g_max_w) nx = g_max_w - 1;
-    if (ny >= g_max_h) ny = g_max_h - 1;
-    g_x = nx;
-    g_y = ny;
+    g_raw_dx += dx;
+    g_raw_dy -= dy; /* PS/2 +dy is up; screen +dy is down */
+    if (g_pointer_lock) {
+        g_x = g_lock_x;
+        g_y = g_lock_y;
+    } else {
+        int nx = g_x + dx;
+        int ny = g_y - dy;
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (nx >= g_max_w) nx = g_max_w - 1;
+        if (ny >= g_max_h) ny = g_max_h - 1;
+        g_x = nx;
+        g_y = ny;
+    }
 
     bool new_l = (flags & 0x01U) != 0;
     bool new_r = (flags & 0x02U) != 0;
@@ -326,6 +352,28 @@ void mouse_set_bounds(int screen_w, int screen_h) {
     g_y = g_max_h / 2;
 }
 
+void mouse_set_pointer_lock(bool locked, int lock_x, int lock_y) {
+    uint32_t irq = irq_save();
+    g_pointer_lock = locked;
+    if (locked) {
+        if (lock_x < 0) lock_x = 0;
+        if (lock_y < 0) lock_y = 0;
+        if (lock_x >= g_max_w) lock_x = g_max_w - 1;
+        if (lock_y >= g_max_h) lock_y = g_max_h - 1;
+        g_lock_x = lock_x;
+        g_lock_y = lock_y;
+        g_x = lock_x;
+        g_y = lock_y;
+    }
+    g_raw_dx = 0;
+    g_raw_dy = 0;
+    irq_restore(irq);
+}
+
+bool mouse_is_pointer_lock(void) {
+    return g_pointer_lock;
+}
+
 void mouse_peek_state(mouse_state_t *out) {
     if (!out) return;
     uint32_t irq = irq_save();
@@ -337,6 +385,9 @@ void mouse_peek_state(mouse_state_t *out) {
     out->left_released = g_left_released;
     out->right_pressed = g_right_pressed;
     out->wheel         = g_wheel_accum;
+    out->dx            = g_raw_dx;
+    out->dy            = g_raw_dy;
+    out->locked        = g_pointer_lock;
     irq_restore(irq);
 }
 
@@ -351,11 +402,16 @@ void mouse_get_state(mouse_state_t *out) {
     out->left_released = g_left_released;
     out->right_pressed = g_right_pressed;
     out->wheel         = g_wheel_accum;
+    out->dx            = g_raw_dx;
+    out->dy            = g_raw_dy;
+    out->locked        = g_pointer_lock;
 
     g_left_pressed  = false;
     g_left_released = false;
     g_right_pressed = false;
     g_wheel_accum   = 0;
+    g_raw_dx        = 0;
+    g_raw_dy        = 0;
     irq_restore(irq);
 }
 

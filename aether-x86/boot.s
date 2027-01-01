@@ -1,16 +1,16 @@
 /*
- * Aether-x86 OS v2.0 (Compaq Presario C700 Edition)
- * Stage-1 Legacy BIOS MBR Bootloader (< 446 bytes code + Partition Table + 0xAA55)
- * 100% Original Implementation. Zero external libraries.
+ * Aether-x86 OS - Stage-1 Legacy BIOS MBR Bootloader (Phase 10 High-Mem Edition)
+ * Loads Stage-2 (vbe_setup.bin at LBA 2700..2703 -> 0x0000:0x8000), which
+ * sets VBE mode, loads OTA cfg (LBA 2710), enables A20, and loads 768 KB kernel
+ * (LBA 1..1536) into 0x00A00000 (10 MB physical RAM) via PM bounce copy.
  */
 
 .code16
 .section .text
 .global _boot_start
 
-.set KERNEL_LOAD_SEG,  0x1000     /* Physical 0x10000 */
-.set KERNEL_LOAD_ADDR, 0x00010000
-.set KERNEL_SECTORS,   768        /* 384 KB kernel capacity (LBA 1..768) */
+.set KERNEL_LOAD_ADDR, 0x00A00000
+.set STAGE2_LBA,       2700
 .set MEMMAP_COUNT_ADDR, 0x04FC
 .set MEMMAP_BUF_ADDR,   0x0500
 
@@ -55,85 +55,29 @@ _boot_start:
 .e820_done:
     movl %ebp, (MEMMAP_COUNT_ADDR)
 
-    /* Load kernel via BIOS INT 13h LBA (AH=42h) in 16-sector chunks */
-    movw $KERNEL_SECTORS, %cx
-    movl $1, %eax
-    movw $KERNEL_LOAD_SEG, %bx
-
-.lba_loop:
-    testw %cx, %cx
-    jz    .load_done
-
-    movw $16, %dx
-    cmpw %dx, %cx
-    jae  .chunk_ok
-    movw %cx, %dx
-.chunk_ok:
-    movw %dx, dap_count
-    movw %bx, dap_segment
-    movl %eax, dap_lba_low
-
-    pushw %ax
-    pushw %bx
-    pushw %cx
-    pushw %dx
-
+    /* Load Stage-2 + VBE loader (LBA 2700..2703 -> 0x0000:0x8000) */
+    movw $4, dap_count
+    movw $0x0000, dap_segment
+    movw $0x8000, dap_offset
+    movl $STAGE2_LBA, dap_lba_low
     movw $3, %di
-.lba_retry:
+.s2_retry:
     movw $dap_packet, %si
     movb boot_drive, %dl
     movb $0x42, %ah
     int  $0x13
-    jnc  .lba_ok
+    jnc  .s2_ok
     xorw %ax, %ax
     movb boot_drive, %dl
     int  $0x13
     decw %di
-    jnz  .lba_retry
-
-    /* LBA read failed after 3 retries: refuse to boot truncated kernel */
-    addw $8, %sp
+    jnz  .s2_retry
     jmp  .disk_fail
 
-
-.lba_ok:
-    xorw %bx, %bx
-    movw $0x0E2E, %ax          /* Print '.' on page 0 */
-    int  $0x10
-    popw %dx
-    popw %cx
-    popw %bx
-    popw %ax
-    subw %dx, %cx
-    addl $16, %eax
-    addw $0x0200, %bx
-    jmp  .lba_loop
-
-.disk_fail:
-    movw $msg_err, %si
-    call bios_print
-.hang:
-    hlt
-    jmp .hang
-
-.load_done:
-    xorw %ax, %ax
-    movw %ax, %es
-
-    /* Load VESA VBE Stage-2 (LBA 1900..1903 -> 0x0000:0x8000) */
-    movw $4, dap_count
-    movw %ax, dap_segment
-    movw $0x8000, dap_offset
-    movl $1900, dap_lba_low
-    movw $dap_packet, %si
-    movb boot_drive, %dl
-    movb $0x42, %ah
-    int  $0x13
-    jc   .no_vbe
+.s2_ok:
     call 0x8000
-.no_vbe:
 
-    /* Enable A20 */
+    /* Ensure A20 is enabled before jumping to 0x00A00000 */
     movw $0x2401, %ax
     int  $0x15
     inb  $0x92, %al
@@ -148,6 +92,13 @@ _boot_start:
     orl  $1, %eax
     movl %eax, %cr0
     ljmp $0x08, $pm_entry
+
+.disk_fail:
+    movw $msg_err, %si
+    call bios_print
+.hang:
+    hlt
+    jmp .hang
 
 bios_print:
     movb $0x0E, %ah
@@ -212,13 +163,13 @@ partition_1:
     .byte 0x83
     .byte 0x01, 0x20, 0x00
     .long 1
-    .long 2047
+    .long 4095                  /* Reserved for 768 KB kernel + 512 KB APKG + VBE + OTA */
 partition_2:
     .byte 0x00
     .byte 0xFE, 0xFF, 0xFF
     .byte 0x0C                  /* FAT32 (LBA) */
     .byte 0xFE, 0xFF, 0xFF
-    .long 2048                  /* Start LBA (1 MiB aligned) */
+    .long 4096                  /* Start LBA (2 MiB aligned) */
     .long 67584                 /* 33 MiB (66,496 data clusters >= 65,525 FAT32 min) */
 .fill 32, 1, 0
 

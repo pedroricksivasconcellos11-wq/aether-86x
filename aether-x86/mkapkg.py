@@ -6,11 +6,13 @@ so Aether-x86 can execute apps outside kernel.bin even on BIOS USB pendrives.
 import os
 import struct
 import sys
+import zlib
 
 APKG_MAGIC = 0x474B5041  # "APKG"
 AEX_MAGIC = 0x31584541   # "AEX1"
-MAX_ENTRIES = 14
-HDR_SIZE = 16 + MAX_ENTRIES * 32  # 464 bytes
+APKG_FLAG_DEFLATE = 1
+MAX_ENTRIES = 32
+HDR_SIZE = 16 + MAX_ENTRIES * 32  # 1040 bytes
 MAX_BUNDLE_BYTES = 512 * 1024
 
 
@@ -28,6 +30,7 @@ def main() -> None:
     payloads = bytearray()
     entries_meta = []
     offset = HDR_SIZE
+    raw_total = 0
 
     for inp in inputs:
         raw = bytearray(open(inp, "rb").read())
@@ -39,14 +42,24 @@ def main() -> None:
         with open(inp, "wb") as wf:
             wf.write(raw)
 
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        comp = co.compress(bytes(raw)) + co.flush()
+        if len(comp) + 16 < len(raw):
+            blob = comp
+            flags = APKG_FLAG_DEFLATE
+        else:
+            blob = bytes(raw)
+            flags = 0
+
         name = os.path.basename(inp).upper()[:15].encode("ascii")
-        entries_meta.append((name, offset, len(raw)))
-        payloads.extend(raw)
-        pad = (16 - (len(raw) % 16)) % 16
+        entries_meta.append((name, offset, len(raw), len(blob), flags))
+        raw_total += len(raw)
+        payloads.extend(blob)
+        pad = (16 - (len(blob) % 16)) % 16
         if pad:
             payloads.extend(b"\x00" * pad)
             offset += pad
-        offset += len(raw)
+        offset += len(blob)
 
     total_bytes = HDR_SIZE + len(payloads)
     if total_bytes > MAX_BUNDLE_BYTES:
@@ -55,16 +68,16 @@ def main() -> None:
 
     hdr = bytearray(HDR_SIZE)
     struct.pack_into("<IIII", hdr, 0, APKG_MAGIC, len(entries_meta), total_bytes, 0)
-    for idx, (name, off, sz) in enumerate(entries_meta):
+    for idx, (name, off, sz, csz, flags) in enumerate(entries_meta):
         base = 16 + idx * 32
         hdr[base:base + len(name)] = name
-        struct.pack_into("<IIII", hdr, base + 16, off, sz, 0, 0)
+        struct.pack_into("<IIII", hdr, base + 16, off, sz, csz, flags)
 
     with open(out_path, "wb") as out_f:
         out_f.write(hdr)
         out_f.write(payloads)
 
-    print(f"APKG bundle: {len(entries_meta)} app(s), {total_bytes} bytes (max {MAX_BUNDLE_BYTES})")
+    print(f"APKG bundle: {len(entries_meta)} app(s), {total_bytes} bytes compressed (raw {raw_total} bytes, max {MAX_BUNDLE_BYTES})")
 
 
 if __name__ == "__main__":

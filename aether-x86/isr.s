@@ -7,6 +7,7 @@
 .section .text
 
 .extern isr_exception_handler
+.extern syscall_int80_handler
 .extern irq_handler
 
 .macro ISR_NOERR num
@@ -135,6 +136,34 @@ irq_common_stub:
     popal
     addl $8, %esp
     sti
+    iret
+
+.global isr128
+isr128:
+    pushl $0
+    pushl $128
+    pushal
+    movw %ds, %ax
+    pushl %eax
+
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    pushl %esp
+    call syscall_int80_handler
+    addl $4, %esp
+
+    popl %eax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    popal
+    addl $8, %esp
     iret
 
 .global idt_load

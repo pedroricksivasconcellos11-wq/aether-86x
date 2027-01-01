@@ -268,6 +268,34 @@ def main() -> None:
                     c, sz = alloc_bytes(af.read())
                 add_dirent(app_clus, make_dirent(fn, 0x20, c, sz))
 
+    doom_dir = os.path.join(base_dir, "doom_data")
+    if os.path.isdir(doom_dir):
+        doom_files = sorted(
+            fn for fn in os.listdir(doom_dir)
+            if os.path.isfile(os.path.join(doom_dir, fn)) and fn.upper().endswith((".AEX", ".WAD"))
+        )
+        if doom_files:
+            d_clus = alloc_dir(ROOT_CLUS)
+            add_dirent(ROOT_CLUS, make_dirent("DOOM", 0x10, d_clus, 0))
+            for fn in doom_files:
+                with open(os.path.join(doom_dir, fn), "rb") as df:
+                    c, sz = alloc_bytes(df.read())
+                add_dirent(d_clus, make_dirent(fn, 0x20, c, sz))
+
+    fw_dir = os.path.join(base_dir, "fw")
+    if os.path.isdir(fw_dir):
+        fw_files = sorted(
+            fn for fn in os.listdir(fw_dir)
+            if os.path.isfile(os.path.join(fw_dir, fn)) and fn.upper().endswith(".BIN")
+        )
+        if fw_files:
+            f_clus = alloc_dir(ROOT_CLUS)
+            add_dirent(ROOT_CLUS, make_dirent("FW", 0x10, f_clus, 0))
+            for fn in fw_files:
+                with open(os.path.join(fw_dir, fn), "rb") as ff:
+                    c, sz = alloc_bytes(ff.read())
+                add_dirent(f_clus, make_dirent(fn, 0x20, c, sz))
+
     total_data_clusters = (PART_SECS - DATA_START_SEC) // SEC_PER_CLUS
     assert total_data_clusters >= 65525, f"FAT32 cluster count too small: {total_data_clusters}"
     free_clusters = total_data_clusters - (next_clus - 2)

@@ -1,7 +1,7 @@
 /*
- * Aether-x86 OS v3.11 - Kernel Linker Script (loaded at 0x00010000)
- * Separates RX (.entry/.text/.rodata) and RW (.data/.bss) program headers
- * to eliminate RWX LOAD segment linker warnings.
+ * Aether-x86 OS - Phase 10 Kernel Linker Script (loaded at 0x00A00000 = 10 MB)
+ * Moved above 1 MB to eliminate the 0x000A0000 (640 KB) VGA/EBDA wall and
+ * double kernel.bin capacity from 384 KB to 768 KB (with 1.25 MB+ .bss room).
  */
 ENTRY(_start)
 OUTPUT_FORMAT(elf32-i386)
@@ -14,7 +14,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x00010000;
+    . = 0x00A00000;
 
     .entry ALIGN(16) : {
         KEEP(*(.entry))

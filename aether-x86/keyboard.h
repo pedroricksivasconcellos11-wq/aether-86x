@@ -33,6 +33,13 @@ uint8_t kbd_getc(void);
 bool kbd_check_ctrl_c(void);
 void kbd_set_keymap(const char *name);
 const char *kbd_get_keymap(void);
+void kbd_set_repeat_preset(int level); /* 0=Normal, 1=Rapido, 2=Turbo (250ms/30Hz) */
+int kbd_get_repeat_preset(void);
+const char *kbd_get_repeat_name(void);
+uint32_t kbd_get_event_count(void);
 void kbd_poll_fallback(void);
+void kbd_inject_key(uint8_t key);
+void kbd_refresh_typematic(void);
+bool kbd_is_key_held(void);
 
 #endif

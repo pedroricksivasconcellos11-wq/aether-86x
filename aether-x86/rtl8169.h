@@ -16,5 +16,6 @@ bool rtl8169_send(const uint8_t *frame, uint16_t len);
 void rtl8169_poll(void);
 void rtl8169_stop(void);
 void rtl8169_get_stats(uint32_t *tx_pkts, uint32_t *rx_pkts, uint32_t *tx_bytes, uint32_t *rx_bytes, uint16_t *dev_id);
+void rtl8169_get_debug(uint8_t *out_phy, uint16_t *out_bmsr, uint16_t *out_isr, uint8_t *out_mode);
 
 #endif

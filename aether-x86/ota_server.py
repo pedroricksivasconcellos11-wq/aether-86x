@@ -33,7 +33,7 @@ KERNEL_PATH = os.path.join(BASE_DIR, "kernel.bin")
 APKG_PATH = os.path.join(BASE_DIR, "apkg.bin")
 UPDATER_H_PATH = os.path.join(BASE_DIR, "updater.h")
 
-MAX_KERNEL_BYTES = 393216  # 768 setores
+MAX_KERNEL_BYTES = 786432  # 1536 setores
 MAX_APKG_BYTES = 524288    # 1024 setores
 KERNEL_MAGIC = bytes([0xFA, 0x66, 0xB8, 0x10, 0x00])
 APKG_MAGIC = b"APKG"

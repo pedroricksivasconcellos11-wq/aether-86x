@@ -7,7 +7,7 @@
 #include "types.h"
 
 static inline void outb(uint16_t port, uint8_t val) {
-    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint8_t inb(uint16_t port) {
@@ -17,7 +17,7 @@ static inline uint8_t inb(uint16_t port) {
 }
 
 static inline void outw(uint16_t port, uint16_t val) {
-    __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint16_t inw(uint16_t port) {
@@ -27,7 +27,7 @@ static inline uint16_t inw(uint16_t port) {
 }
 
 static inline void outl(uint16_t port, uint32_t val) {
-    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint32_t inl(uint16_t port) {
@@ -113,6 +113,10 @@ static inline void cpu_rdmsr(uint32_t msr, uint32_t *lo, uint32_t *hi) {
     __asm__ volatile ("rdmsr" : "=a"(l), "=d"(h) : "c"(msr));
     if (lo) *lo = l;
     if (hi) *hi = h;
+}
+
+static inline void cpu_wrmsr(uint32_t msr, uint32_t lo, uint32_t hi) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
 }
 
 #endif

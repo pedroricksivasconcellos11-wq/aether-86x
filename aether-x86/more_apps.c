@@ -325,8 +325,8 @@ static void hex_load(void) {
         memcpy(g_hex_buf, (const void *)(uintptr_t)0x00000900U, 256);
         k_strcpy(g_hex_status, "VBE Info Block @ 0x00000900");
     } else if (g_hex_src == 2) {
-        memcpy(g_hex_buf, (const void *)(uintptr_t)0x00010000U, 512);
-        k_strcpy(g_hex_status, "Kernel Entry @ 0x00010000");
+        memcpy(g_hex_buf, (const void *)(uintptr_t)0x00A00000U, 512);
+        k_strcpy(g_hex_status, "Kernel Entry @ 0x00A00000");
     } else {
         const ramfs_file_t *rf = NULL;
         for (int i = 0; i < RAMFS_MAX_FILES; i++) {

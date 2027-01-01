@@ -8,6 +8,7 @@
 #include "font_alt.h"
 #include "cpu.h"
 #include "paging.h"
+#include "kheap.h"
 #include "string.h"
 
 #define BOOT_VBE_INFO_ADDR 0x00000900U
@@ -37,8 +38,17 @@ static uint8_t   g_gpos    = 8;
 static uint8_t   g_bpos    = 0;
 static bool      g_std_xrgb = true;
 
-static volatile uint8_t *g_fb      = NULL;
-static uint32_t         *g_backbuf = (uint32_t *)(uintptr_t)GFX_BACKBUF_ADDR;
+static volatile uint8_t *g_fb           = NULL;
+static uint32_t         *g_backbuf      = (uint32_t *)(uintptr_t)GFX_BACKBUF_ADDR;
+static uint32_t         *g_backbuf_heap = NULL;
+static uint32_t          g_backbuf_cap  = 0;
+static uint32_t         *g_fb_shadow    = NULL;
+static uint32_t          g_shadow_cap   = 0;
+static bool              g_shadow_valid = false;
+static int               g_cur_x = -100, g_cur_y = -100;
+static cursor_style_t    g_cur_style    = CURSOR_ARROW;
+static bool              g_cur_drawn    = false;
+static bool              g_cur_hidden   = false;
 
 static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
 
@@ -118,7 +128,21 @@ bool gfx_init(void) {
     if (vbe.bpp != 32 && vbe.bpp != 24) return false;
     if (cpu_get_info()->ram_usable_kb < 16384U) return false;
     uint32_t backbuf_bytes = (uint32_t)vbe.width * (uint32_t)vbe.height * 4U;
-    if (backbuf_bytes > 5U * 1024U * 1024U) return false; /* Guard 0x00400000..0x008FFFFF */
+    if (backbuf_bytes == 0U || backbuf_bytes > 10U * 1024U * 1024U) return false;
+
+    /* Fixed 0x00400000..0x0087FFFF safely holds modes up to 1280x900 (4.5 MB);
+     * larger panels (1366x768, 1600x900, 1920x1080) use high-RAM kernel heap. */
+    if (backbuf_bytes <= 4608000U) {
+        g_backbuf = (uint32_t *)(uintptr_t)GFX_BACKBUF_ADDR;
+    } else {
+        if (!g_backbuf_heap || g_backbuf_cap < backbuf_bytes) {
+            if (g_backbuf_heap) kfree(g_backbuf_heap);
+            g_backbuf_heap = (uint32_t *)kmalloc((size_t)backbuf_bytes);
+            g_backbuf_cap  = g_backbuf_heap ? backbuf_bytes : 0U;
+        }
+        if (!g_backbuf_heap) return false;
+        g_backbuf = g_backbuf_heap;
+    }
 
     g_w        = (int)vbe.width;
     g_h        = (int)vbe.height;
@@ -129,13 +153,24 @@ bool gfx_init(void) {
     g_bpos     = vbe.b_pos;
     g_std_xrgb = (g_rpos == 16 && g_gpos == 8 && g_bpos == 0);
     uint32_t fb_bytes = g_pitch * (uint32_t)g_h;
+    if (fb_bytes == 0U || (uint64_t)vbe.fb_phys + (uint64_t)fb_bytes > 0xFFFFFFFFULL) return false;
     if (paging_is_enabled()) {
-        if (!paging_map_range(vbe.fb_phys, vbe.fb_phys, fb_bytes, PAGE_PRESENT | PAGE_RW | PAGE_PWT)) {
+        uint32_t fb_flags = PAGE_PRESENT | PAGE_RW | (paging_has_pat_wc() ? PAGE_PAT : PAGE_PWT);
+        if (!paging_map_range(vbe.fb_phys, vbe.fb_phys, fb_bytes, fb_flags)) {
             return false;
         }
     }
     g_fb       = (volatile uint8_t *)(uintptr_t)vbe.fb_phys;
     g_active   = true;
+
+    if ((!g_fb_shadow || g_shadow_cap < backbuf_bytes) && cpu_get_info()->ram_usable_kb >= 65536U) {
+        if (g_fb_shadow) kfree(g_fb_shadow);
+        g_fb_shadow  = (uint32_t *)kmalloc((size_t)backbuf_bytes);
+        g_shadow_cap = g_fb_shadow ? backbuf_bytes : 0U;
+    }
+    g_shadow_valid = false;
+    g_cur_drawn    = false;
+    g_cur_style    = CURSOR_ARROW;
 
     gfx_reset_clip();
     memset(g_backbuf, 0, (size_t)backbuf_bytes);
@@ -147,6 +182,43 @@ int gfx_width(void)      { return g_w; }
 int gfx_height(void)     { return g_h; }
 uint8_t gfx_bpp(void)    { return g_bpp; }
 uint32_t *gfx_backbuffer(void) { return g_backbuf; }
+
+void gfx_blit_rgba32_2x(int dx, int dy, const uint8_t *rgba, int w, int h) {
+    if (!g_active || !rgba || w <= 0 || h <= 0) return;
+    int sx0 = 0;
+    if (dx < g_clip_x0) sx0 = (g_clip_x0 - dx + 1) / 2;
+    int sx1 = w;
+    if (dx + sx1 * 2 > g_clip_x1) sx1 = (g_clip_x1 - dx) / 2;
+    if (sx0 >= sx1) return;
+
+    bool full_ok = ((uintptr_t)rgba & 3U) == 0;
+    for (int y = 0; y < h; y++) {
+        int y0 = dy + y * 2;
+        int y1 = y0 + 1;
+        bool ok0 = (y0 >= g_clip_y0 && y0 < g_clip_y1);
+        bool ok1 = (y1 >= g_clip_y0 && y1 < g_clip_y1);
+        if (!ok0 && !ok1) continue;
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4U;
+        uint32_t *d0 = ok0 ? (g_backbuf + (uint32_t)y0 * (uint32_t)g_w + dx + sx0 * 2) : NULL;
+        uint32_t *d1 = ok1 ? (g_backbuf + (uint32_t)y1 * (uint32_t)g_w + dx + sx0 * 2) : NULL;
+        if (full_ok) {
+            const uint32_t *s32 = (const uint32_t *)row;
+            for (int x = sx0; x < sx1; x++) {
+                uint32_t v = s32[x];
+                uint32_t px = ((v & 0xFFU) << 16) | (v & 0xFF00U) | ((v >> 16) & 0xFFU);
+                if (d0) { d0[0] = px; d0[1] = px; d0 += 2; }
+                if (d1) { d1[0] = px; d1[1] = px; d1 += 2; }
+            }
+        } else {
+            for (int x = sx0; x < sx1; x++) {
+                const uint8_t *p = row + x * 4;
+                uint32_t px = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
+                if (d0) { d0[0] = px; d0[1] = px; d0 += 2; }
+                if (d1) { d1[0] = px; d1[1] = px; d1 += 2; }
+            }
+        }
+    }
+}
 
 void gfx_set_clip(int x, int y, int w, int h) {
     int x0 = x < 0 ? 0 : x;
@@ -188,7 +260,8 @@ void gfx_fill_rect(int x, int y, int w, int h, uint32_t rgb) {
     int cw = x1 - x0;
     for (int ry = y0; ry < y1; ry++) {
         uint32_t *row = g_backbuf + (uint32_t)ry * (uint32_t)g_w + x0;
-        for (int i = 0; i < cw; i++) row[i] = rgb;
+        uint32_t cnt = (uint32_t)cw;
+        asm volatile("rep stosl" : "+D"(row), "+c"(cnt) : "a"(rgb) : "memory");
     }
 }
 
@@ -617,7 +690,33 @@ static void fb_put_hw(int x, int y, uint32_t rgb) {
     }
 }
 
-static void blit_rect_to_fb(int rx, int ry, int rw, int rh) {
+static void blit_span_to_fb(int y, int x0, int cw, bool sync_shadow) {
+    const uint32_t *src = g_backbuf + (uint32_t)y * (uint32_t)g_w + x0;
+    if (sync_shadow && g_fb_shadow && g_shadow_valid) {
+        uint32_t *shd = g_fb_shadow + (uint32_t)y * (uint32_t)g_w + x0;
+        memcpy(shd, src, (size_t)cw * 4U);
+    }
+    if (g_bpp == 32 && g_std_xrgb) {
+        volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 4U);
+        uint32_t cnt = (uint32_t)cw;
+        const uint32_t *s = src;
+        volatile uint32_t *d = dst;
+        asm volatile("rep movsl" : "+D"(d), "+S"(s), "+c"(cnt) : : "memory");
+    } else if (g_bpp == 32) {
+        volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 4U);
+        for (int i = 0; i < cw; i++) dst[i] = pack_hw_pixel(src[i]);
+    } else {
+        volatile uint8_t *dst = g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 3U;
+        for (int i = 0; i < cw; i++) {
+            uint32_t c = pack_hw_pixel(src[i]);
+            dst[i * 3 + 0] = (uint8_t)(c & 0xFFU);
+            dst[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFFU);
+            dst[i * 3 + 2] = (uint8_t)((c >> 16) & 0xFFU);
+        }
+    }
+}
+
+static void blit_rect_to_fb(int rx, int ry, int rw, int rh, bool sync_shadow) {
     int x0 = rx < 0 ? 0 : rx;
     int y0 = ry < 0 ? 0 : ry;
     int x1 = (rx + rw) > g_w ? g_w : (rx + rw);
@@ -626,24 +725,48 @@ static void blit_rect_to_fb(int rx, int ry, int rw, int rh) {
 
     int cw = x1 - x0;
     for (int y = y0; y < y1; y++) {
-        const uint32_t *src = g_backbuf + (uint32_t)y * (uint32_t)g_w + x0;
-        if (g_bpp == 32 && g_std_xrgb) {
-            volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 4U);
-            uint32_t cnt = (uint32_t)cw;
-            const uint32_t *s = src;
-            volatile uint32_t *d = dst;
-            asm volatile("rep movsl" : "+D"(d), "+S"(s), "+c"(cnt) : : "memory");
-        } else if (g_bpp == 32) {
-            volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 4U);
-            for (int i = 0; i < cw; i++) dst[i] = pack_hw_pixel(src[i]);
-        } else {
-            volatile uint8_t *dst = g_fb + (uint32_t)y * g_pitch + (uint32_t)x0 * 3U;
-            for (int i = 0; i < cw; i++) {
-                uint32_t c = pack_hw_pixel(src[i]);
-                dst[i * 3 + 0] = (uint8_t)(c & 0xFFU);
-                dst[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFFU);
-                dst[i * 3 + 2] = (uint8_t)((c >> 16) & 0xFFU);
+        blit_span_to_fb(y, x0, cw, sync_shadow);
+    }
+}
+
+static void blit_diff_rect_to_fb(int rx, int ry, int rw, int rh) {
+    if (!g_fb_shadow) {
+        blit_rect_to_fb(rx, ry, rw, rh, false);
+        return;
+    }
+    if (!g_shadow_valid) {
+        blit_rect_to_fb(0, 0, g_w, g_h, false);
+        memcpy(g_fb_shadow, g_backbuf, (size_t)g_w * (size_t)g_h * 4U);
+        g_shadow_valid = true;
+        return;
+    }
+    int x0 = rx < 0 ? 0 : rx;
+    int y0 = ry < 0 ? 0 : ry;
+    int x1 = (rx + rw) > g_w ? g_w : (rx + rw);
+    int y1 = (ry + rh) > g_h ? g_h : (ry + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *src = g_backbuf + (uint32_t)y * (uint32_t)g_w;
+        uint32_t       *shd = g_fb_shadow + (uint32_t)y * (uint32_t)g_w;
+        int x = x0;
+        while (x < x1) {
+            while (x < x1 && src[x] == shd[x]) x++;
+            if (x >= x1) break;
+            int span_start = x;
+            int clean = 0;
+            x++;
+            while (x < x1) {
+                if (src[x] != shd[x]) {
+                    clean = 0;
+                } else {
+                    clean++;
+                    if (clean >= 8) break;
+                }
+                x++;
             }
+            int span_end = (clean >= 8) ? (x - clean + 1) : x;
+            blit_span_to_fb(y, span_start, span_end - span_start, true);
         }
     }
 }
@@ -727,14 +850,65 @@ static void draw_cursor_fb(int cx, int cy, cursor_style_t style) {
     }
 }
 
+static void erase_old_cursor(void) {
+    if (!g_cur_drawn) return;
+    blit_rect_to_fb(g_cur_x - 12, g_cur_y - 12, 36, 36, true);
+    g_cur_drawn = false;
+}
+
+void gfx_set_cursor_hidden(bool hidden) {
+    if (g_cur_hidden == hidden) return;
+    g_cur_hidden = hidden;
+    if (hidden && g_cur_drawn) {
+        erase_old_cursor();
+    }
+}
+
+bool gfx_is_cursor_hidden(void) {
+    return g_cur_hidden;
+}
+
 void gfx_present_full(int cursor_x, int cursor_y, cursor_style_t style) {
     if (!g_active) return;
-    blit_rect_to_fb(0, 0, g_w, g_h);
-    draw_cursor_fb(cursor_x, cursor_y, style);
+    erase_old_cursor();
+    blit_diff_rect_to_fb(0, 0, g_w, g_h);
+    if (!g_cur_hidden) {
+        draw_cursor_fb(cursor_x, cursor_y, style);
+        g_cur_x     = cursor_x;
+        g_cur_y     = cursor_y;
+        g_cur_style = style;
+        g_cur_drawn = true;
+    }
+}
+
+void gfx_present_rect(int x, int y, int w, int h, int cursor_x, int cursor_y, cursor_style_t style) {
+    if (!g_active) return;
+    erase_old_cursor();
+    blit_diff_rect_to_fb(x, y, w, h);
+    if (!g_cur_hidden) {
+        draw_cursor_fb(cursor_x, cursor_y, style);
+        g_cur_x     = cursor_x;
+        g_cur_y     = cursor_y;
+        g_cur_style = style;
+        g_cur_drawn = true;
+    }
 }
 
 void gfx_update_cursor_only(int old_x, int old_y, int new_x, int new_y, cursor_style_t style) {
     if (!g_active) return;
-    blit_rect_to_fb(old_x - 12, old_y - 12, 36, 36);
+    if (g_cur_hidden) {
+        if (g_cur_drawn) erase_old_cursor();
+        return;
+    }
+    if (g_cur_drawn && g_cur_x == new_x && g_cur_y == new_y && g_cur_style == style) return;
+    if (g_cur_drawn) {
+        erase_old_cursor();
+    } else {
+        blit_rect_to_fb(old_x - 12, old_y - 12, 36, 36, true);
+    }
     draw_cursor_fb(new_x, new_y, style);
+    g_cur_x     = new_x;
+    g_cur_y     = new_y;
+    g_cur_style = style;
+    g_cur_drawn = true;
 }

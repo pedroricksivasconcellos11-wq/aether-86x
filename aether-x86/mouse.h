@@ -15,10 +15,15 @@ typedef struct {
     bool left_released;
     bool right_pressed;
     int  wheel;
+    int  dx;
+    int  dy;
+    bool locked;
 } mouse_state_t;
 
 void mouse_init(int screen_w, int screen_h);
 void mouse_set_bounds(int screen_w, int screen_h);
+void mouse_set_pointer_lock(bool locked, int lock_x, int lock_y);
+bool mouse_is_pointer_lock(void);
 void mouse_handle_byte(uint8_t b);
 void mouse_handle_usb_hid_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
 void mouse_handle_touch_abs(int abs_x, int abs_y, bool touching);

@@ -6,13 +6,15 @@
 
 #include "types.h"
 
-#define ATA_MAX_DRIVES 4
+#define ATA_MAX_DRIVES 6
 
 typedef struct {
     bool     present;
     bool     removable;
-    uint8_t  channel;   /* 0 = Primary (0x1F0), 1 = Secondary (0x170) */
+    uint8_t  channel;   /* 0 = Primary, 1 = Secondary, 2+ = PCI Native IDE */
     uint8_t  drive;     /* 0 = Master, 1 = Slave */
+    uint16_t io_base;
+    uint16_t ctrl_base;
     uint32_t sectors28; /* Total 28-bit LBA sectors */
     char     model[44];
 } ata_drive_info_t;
@@ -21,6 +23,8 @@ typedef struct {
     bool     present;
     uint8_t  channel;
     uint8_t  drive;
+    uint16_t io_base;
+    uint16_t ctrl_base;
     char     model[44];
 } atapi_drive_info_t;
 

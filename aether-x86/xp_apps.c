@@ -303,8 +303,17 @@ static void cmd_exec(const char *raw) {
 
     if (k_strcasecmp(cmd, "help") == 0) {
         cmd_push("Disk: ls/dir, pwd, cd <p>, mkdir <p>, rmdir <p>, cat <f>, write <f> <txt>");
-        cmd_push("Sys:  rm <f>, disks, unlock <dev>, ps, mem, sysinfo, ver, cls");
+        cmd_push("Sys:  rm <f>, disks, unlock <dev>, ps, mem, sysinfo, ver, cls, exit");
         cmd_push("Net:  ipconfig, dhcp, usb, update, open <app>, echo <txt>");
+    } else if (k_strcasecmp(cmd, "exit") == 0 || k_strcasecmp(cmd, "quit") == 0) {
+        gui_task_win_t wins[12];
+        int wc = gui_list_open_wins(wins, 12);
+        for (int i = 0; i < wc; i++) {
+            if (wins[i].active || k_strstr(wins[i].title, "Terminal") != NULL) {
+                gui_close_win_idx(wins[i].idx);
+                break;
+            }
+        }
     } else if (k_strcasecmp(cmd, "ver") == 0) {
         cmd_push("Aether-x86 OS v" AETHER_VERSION_STR " (Etapa 4: Apps + FAT32 + TLS 1.2)");
     } else if (k_strcasecmp(cmd, "cls") == 0 || k_strcasecmp(cmd, "clear") == 0) {
@@ -537,7 +546,17 @@ static void cmd_exec(const char *raw) {
         else if (k_strcasecmp(a, "fractal") == 0) { gui_open_app(WIN_FRACTAL); cmd_push("Abrindo Fractais 32-bit..."); }
         else if (k_strcasecmp(a, "bench") == 0) { gui_open_app(WIN_BENCH); cmd_push("Abrindo Benchmark..."); }
         else if (k_strcasecmp(a, "drivers") == 0 || k_strcasecmp(a, "hardware") == 0) { gui_open_app(WIN_DEVMGR); cmd_push("Abrindo Gerenciador de Dispositivos..."); }
-        else cmd_push("Apps: chrome files notepad paint calc tasks control drivers snake 2048 breakout pong hex cal fractal bench");
+        else if (k_strcasecmp(a, "doom") == 0) { gui_open_app(WIN_DOOM); cmd_push("Abrindo DOOM Real..."); }
+        else if (k_strcasecmp(a, "apps100") == 0 || k_strcasecmp(a, "100apps") == 0 || k_strcasecmp(a, "centena") == 0) { gui_open_app(WIN_CENTENA); cmd_push("Abrindo 100 Apps+..."); }
+        else if (k_strcasecmp(a, "rar") == 0 || k_strcasecmp(a, "winrar") == 0) { gui_open_app(WIN_WINRAR); cmd_push("Abrindo AetherRAR..."); }
+        else if (k_strcasecmp(a, "arcade") == 0 || k_strcasecmp(a, "snes") == 0) { gui_open_app(WIN_ARCADE); cmd_push("Abrindo SNES Arcade..."); }
+        else if (k_strcasecmp(a, "store") == 0 || k_strcasecmp(a, "loja") == 0) { gui_open_app(WIN_STORE); cmd_push("Abrindo AetherStore..."); }
+        else if (k_strcasecmp(a, "tools") == 0 || k_strcasecmp(a, "ferramentas") == 0) { gui_open_app(WIN_TOOLS); cmd_push("Abrindo Ferramentas..."); }
+        else if (k_strcasecmp(a, "mpgame") == 0 || k_strcasecmp(a, "multiplayer") == 0 || k_strcasecmp(a, "online") == 0) { gui_open_app(WIN_MPGAME); cmd_push("Abrindo Jogos Online..."); }
+        else if (k_strcasecmp(a, "vida") == 0) { gui_open_app(WIN_VIDA); cmd_push("Abrindo Vida..."); }
+        else if (k_strcasecmp(a, "port2") == 0 || k_strcasecmp(a, "ports") == 0) { gui_open_app(WIN_PORT2); cmd_push("Abrindo Ports C..."); }
+        else if (k_strcasecmp(a, "wifi") == 0) { gui_open_app(WIN_WIFI); cmd_push("Abrindo Wi-Fi C700..."); }
+        else cmd_push("Apps: chrome files notepad paint calc tasks control drivers doom apps100 rar arcade store tools mpgame wifi");
     } else if (k_strcasecmp(cmd, "drivers") == 0 || k_strcasecmp(cmd, "dispositivos") == 0) {
         const c700_hw_t *h = c700_get_hw();
         char msg[80], nb[12];
@@ -1343,9 +1362,13 @@ void xp_app_draw(win_app_t app, int cx, int cy, int cw, int ch) {
 
             /* 2. Teclado e Mouse */
             draw_panel(cx + 14, cy + 104, cw - 28, 76, RGB(255, 255, 255), RGB(148, 163, 184));
-            gfx_draw_text_bold(cx + 24, cy + 111, "Teclado PS/2 & Mouse / Touchpad:", RGB(15, 23, 42));
+            gfx_draw_text_bold(cx + 24, cy + 111, "Teclado PS/2 & USB / Mouse:", RGB(15, 23, 42));
             const char *km = kbd_get_keymap();
-            bool is_br = (k_strcasecmp(km, "br") == 0);
+            bool is_br = (k_strstr(km, "ABNT2") != NULL || k_strcasecmp(km, "br") == 0);
+            int cur_rep = kbd_get_repeat_preset();
+            static const char *rlbls[3] = {"Rep: Normal", "Rep: Rapido", "Rep: Turbo"};
+            draw_btn(cx + 356, cy + 108, 196, 22, rlbls[cur_rep >= 0 && cur_rep <= 2 ? cur_rep : 2],
+                     RGB(14, 116, 144), RGB(255, 255, 255));
             draw_btn(cx + 24,  cy + 136, 98, 28, "ABNT2 BR", is_br ? RGB(22, 163, 74) : RGB(241, 245, 249), is_br ? RGB(255, 255, 255) : RGB(15, 23, 42));
             draw_btn(cx + 128, cy + 136, 98, 28, "US Intl", !is_br ? RGB(22, 163, 74) : RGB(241, 245, 249), !is_br ? RGB(255, 255, 255) : RGB(15, 23, 42));
             int cur_ms = mouse_get_sensitivity_tenths();
@@ -1921,6 +1944,13 @@ bool xp_app_handle_mouse(win_app_t app, int cx, int cy, int cw, int ch, const mo
                     return true;
                 }
             }
+            if (hit(ms, cx + 356, cy + 108, 196, 22)) {
+                int nxt = (kbd_get_repeat_preset() + 1) % 3;
+                kbd_set_repeat_preset(nxt);
+                k_strcpy(g_ctl_msg, "Teclado: ");
+                k_strcat(g_ctl_msg, kbd_get_repeat_name());
+                return true;
+            }
             if (hit(ms, cx + 24, cy + 136, 98, 28)) {
                 kbd_set_keymap("br");
                 k_strcpy(g_ctl_msg, "Teclado definido para ABNT2 BR.");
@@ -2133,6 +2163,7 @@ bool xp_app_handle_mouse(win_app_t app, int cx, int cy, int cw, int ch, const mo
 /* Keyboard Input                                                             */
 /* ========================================================================== */
 bool xp_app_handle_key(win_app_t app, uint8_t key) {
+    if (key == KEY_ESC || key == KEY_CTRL_Q) return false;
     if (app == WIN_CMD) {
         if (key == '\n') { cmd_exec(g_cmd_in); g_cmd_in[0] = '\0'; return true; }
         if (key == KEY_UP && g_cmd_hist_cnt > 0) {

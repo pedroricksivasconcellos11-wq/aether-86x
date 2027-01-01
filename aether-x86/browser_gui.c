@@ -349,10 +349,27 @@ static void clear_tab_tls(br_tab_t *t) {
 
 static void resolve_url(const char *base, const char *href, char *out, int cap) {
     if (k_strncmp(href, "http://", 7) == 0 || k_strncmp(href, "https://", 8) == 0 ||
+        k_strncmp(href, "ftp://", 6) == 0 ||
         k_strncmp(href, "about:", 6) == 0 || k_strncmp(href, "chrome://", 9) == 0 ||
         k_strncmp(href, "ramfs:", 6) == 0 || k_strncmp(href, "fat32:", 6) == 0 ||
         k_strncmp(href, "app:", 4) == 0 || k_strncmp(href, "js:", 3) == 0) {
         k_strncpy(out, href, (uint32_t)cap);
+        return;
+    }
+    if (k_strncmp(base, "ftp://", 6) == 0) {
+        k_strncpy(out, base, (uint32_t)cap);
+        int bl = (int)k_strlen(out);
+        while (bl > 6 && out[bl - 1] != '/') bl--;
+        if (bl <= 6) {
+            k_strncpy(out, base, (uint32_t)cap);
+            if ((int)k_strlen(out) + 1 < cap) k_strcat(out, "/");
+            bl = (int)k_strlen(out);
+        }
+        out[bl] = '\0';
+        const char *h = href;
+        if (h[0] == '/') h++;
+        int rem = cap - bl - 1;
+        if (rem > 0) k_strncpy(out + bl, h, (uint32_t)rem);
         return;
     }
     http_resolve_url(base, href, out, (uint32_t)cap);
@@ -1732,8 +1749,9 @@ static void build_youtube_portal(void) {
     add_item(BITEM_HR, 16, y, vp - 32, 1, "", NULL); y += 10;
     add_item(BITEM_H2, 16, y, vp - 32, 20, "Como assistir YouTube de verdade?", NULL); y += 22;
     add_item(BITEM_TEXT, 16, y, vp - 32, 18, "YouTube usa H.264/VP9/AV1 + DRM + JS (~250 MB). No OS (384 KB):", NULL); y += 19;
-    add_item(BITEM_TEXT, 16, y, vp - 32, 18, "Use a aba 'YouTube' no Aether-x86 Studio para streaming completo", NULL); y += 19;
-    add_item(BITEM_TEXT, 16, y, vp - 32, 18, "ou converta qualquer MP4/WebM para .AEV1 e salve em /VIDEOS!", NULL); y += 24;
+    add_item(BITEM_TEXT, 16, y, vp - 32, 18, "Use a aba 'Navegador' no Studio para YouTube e web completa", NULL); y += 19;
+    add_item(BITEM_TEXT, 16, y, vp - 32, 18, "ou converta qualquer MP4/WebM para .AEV1 e salve em /VIDEOS!", NULL); y += 22;
+    add_item(BITEM_LINK, 16, y, 360, 18, "Drivers Compaq C700 (DriverScape) ->", "https://www.driverscape.com/manufacturers/hp/laptops-desktops/compaq-presario-c700"); y += 20;
     add_item(BITEM_LINK, 16, y, 320, 18, "Demo online HTTPS (demo.aev) ->", AETHER_DEMO_AEV);
     k_strcpy(g_status, "AetherTube pronto (FAT32 /VIDEOS ativo)");
 }
@@ -2406,6 +2424,11 @@ static bool launch_app_url(const char *name) {
     if (k_strcasecmp(name, "cmd") == 0)            { gui_open_app(WIN_CMD); return true; }
     if (k_strcasecmp(name, "control") == 0)        { gui_open_app(WIN_CONTROL); return true; }
     if (k_strcasecmp(name, "tasks") == 0)          { gui_open_app(WIN_TASKS); return true; }
+    if (k_strcasecmp(name, "wifi") == 0)           { gui_open_app(WIN_WIFI); return true; }
+    if (k_strcasecmp(name, "cs") == 0)             { gui_open_app(WIN_CS); return true; }
+    if (k_strcasecmp(name, "exeport") == 0 || k_strcasecmp(name, "exeporter") == 0) {
+        gui_open_app(WIN_EXEPORTR); return true;
+    }
     return false;
 }
 
@@ -2689,12 +2712,38 @@ static void navigate_internal(const char *target, bool record_hist, int redir_de
     }
 
     char full[160];
-    if (k_strncmp(tr, "https://", 8) == 0 || k_strncmp(tr, "http://", 7) == 0) {
-        k_strncpy(full, tr, sizeof(full));
-    } else {
-        k_strcpy(full, "https://");
-        k_strncpy(full + 8, tr, sizeof(full) - 8);
+    bool no_scheme = (k_strncmp(tr, "https://", 8) != 0 &&
+                      k_strncmp(tr, "http://", 7) != 0 &&
+                      k_strncmp(tr, "ftp://", 6) != 0);
+    bool is_ip_or_local = false;
+    {
+        /* Detect raw IPv4 (e.g. 192.168.x.x), localhost, or explicit :port without scheme */
+        int dots = 0;
+        bool all_ip_ch = true;
+        const char *colon = NULL;
+        for (int i = 0; tr[i] && tr[i] != '/'; i++) {
+            if (tr[i] == ':') { colon = &tr[i]; break; }
+            if (tr[i] == '.') dots++;
+            else if (tr[i] < '0' || tr[i] > '9') all_ip_ch = false;
+        }
+        if ((dots == 3 && all_ip_ch) || k_strncmp(tr, "localhost", 9) == 0 || colon != NULL) {
+            is_ip_or_local = true;
+        }
+        int cport = colon ? k_atoi(colon + 1) : 0;
+        if (!no_scheme) {
+            k_strncpy(full, tr, sizeof(full));
+        } else if (is_ip_or_local && (cport == 21 || cport == 2121 || cport == 2221 || cport == 3721)) {
+            k_strcpy(full, "ftp://");
+            k_strncpy(full + 6, tr, sizeof(full) - 6);
+        } else if (is_ip_or_local) {
+            k_strcpy(full, "http://");
+            k_strncpy(full + 7, tr, sizeof(full) - 7);
+        } else {
+            k_strcpy(full, "https://");
+            k_strncpy(full + 8, tr, sizeof(full) - 8);
+        }
     }
+
     /* Redirect bare leankernel-os.ai.studio root to lightweight HTML portal */
     if (k_strcmp(full, "https://" AETHER_APP_HOST) == 0 ||
         k_strcmp(full, "https://" AETHER_APP_HOST "/") == 0) {
@@ -2715,11 +2764,132 @@ static void navigate_internal(const char *target, bool record_hist, int redir_de
         clear_tab_tls(t);
         g_item_count = 0; g_content_h = 0; t->scroll_y = 0;
         k_strcpy(t->title, "Sem Internet");
-        k_strcpy(g_status, "Offline - conecte cabo RJ-45 ou USB Android");
-        add_item(BITEM_H1, 16, 20, 500, 34, "Sem conexao com a Internet", NULL);
-        add_item(BITEM_TEXT, 16, 60, 520, 18, "Verifique o cabo de rede ou ative Ancoragem USB no celular.", NULL);
+        k_strcpy(g_status, "Offline - conecte cabo RJ-45, Wi-Fi ou USB Android");
+        add_item(BITEM_H1, 16, 20, 500, 34, "Sem conexao de rede", NULL);
+        add_item(BITEM_TEXT, 16, 60, 540, 18, "Conecte cabo RJ-45, use Wi-Fi Center ou Ancoragem USB.", NULL);
         add_item(BITEM_BTN_NET, 16, 92, 270, 28, "Conectar USB / Obter IP (DHCP)", NULL);
-        add_item(BITEM_LINK, 16, 134, 240, 20, "Assistir Video Demo Offline ->", "about:video");
+        add_item(BITEM_LINK, 16, 134, 240, 20, "Abrir Central Wi-Fi ->", "app:wifi");
+        return;
+    }
+
+    /* Handle FTP client URLs directly (browser directory list + download to /EXE/) */
+    if (k_strncmp(full, "ftp://", 6) == 0) {
+ftp_run:;
+        reset_media_state();
+        clear_tab_tls(t);
+        g_item_count = 0; g_content_h = 0; t->scroll_y = 0;
+        uint32_t dl_cap = 524288U;
+        uint8_t *dl_buf = (uint8_t *)kmalloc(dl_cap);
+        uint32_t cap = dl_buf ? dl_cap : (BR_RAW_CAP - 1U);
+        uint8_t *dst = dl_buf ? dl_buf : (uint8_t *)g_raw;
+        uint32_t rx_len = 0;
+        bool is_dir = false;
+        k_strcpy(g_status, "Conectando FTP (PASV)...");
+        if (!net_ftp_fetch(full, dst, cap - 1U, &rx_len, &is_dir, false, false)) {
+            if (dl_buf) kfree(dl_buf);
+            const char *err = net_get_last_tcp_err();
+            k_strcpy(t->title, "Erro FTP");
+            k_strncpy(g_status, err, sizeof(g_status));
+            add_item(BITEM_H1, 16, 20, 540, 34, "Falha na conexao FTP", NULL);
+            add_item(BITEM_CODE, 16, 60, 560, 24, full, NULL);
+            add_item(BITEM_BADGE_WARN, 16, 94, 560, 26, err[0] ? err : "Servidor FTP nao respondeu.", NULL);
+            add_item(BITEM_LINK, 16, 134, 240, 20, "Abrir Portador .EXE (FTP LAN) ->", "app:exeport");
+            return;
+        }
+        dst[rx_len < cap ? rx_len : cap - 1U] = '\0';
+        char base_dir[160];
+        k_strncpy(base_dir, full, sizeof(base_dir));
+        if (is_dir) {
+            if (base_dir[k_strlen(base_dir) - 1] != '/' && k_strlen(base_dir) + 1 < sizeof(base_dir)) {
+                k_strcat(base_dir, "/");
+            }
+        } else {
+            int bi = (int)k_strlen(base_dir);
+            while (bi > 6 && base_dir[bi - 1] != '/') bi--;
+            base_dir[bi] = '\0';
+        }
+        if (is_dir) {
+            k_strcpy(t->title, "FTP Diretorio");
+            add_item(BITEM_H1, 16, 14, 560, 32, "Servidor FTP - Arquivos Remotos", NULL);
+            add_item(BITEM_CODE, 16, 50, 560, 22, full, NULL);
+            int y = 84;
+            int shown = 0;
+            const char *ls = (const char *)dst;
+            while (*ls && y < 3200 && g_item_count + 2 < BR_MAX_ITEMS) {
+                char ln[180];
+                int li = 0;
+                while (*ls && *ls != '\n' && li < 178) {
+                    if (*ls != '\r') ln[li++] = *ls;
+                    ls++;
+                }
+                if (*ls == '\n') ls++;
+                ln[li] = '\0';
+                if (!ln[0]) continue;
+                /* Extract filename from Unix LIST line or raw NLST line */
+                bool entry_dir = (ln[0] == 'd' || ln[0] == 'D' || k_strstr(ln, "<DIR>") != NULL);
+                const char *fn = ln;
+                if (ln[0] == '-' || ln[0] == 'd' || ln[0] == 'l') {
+                    int spaces = 0;
+                    const char *p = ln;
+                    while (*p && spaces < 8) {
+                        while (*p && *p != ' ') p++;
+                        while (*p == ' ') p++;
+                        spaces++;
+                    }
+                    if (*p) fn = p;
+                } else {
+                    const char *sp = k_strchr(ln, ' ');
+                    if (sp) {
+                        const char *last = ln;
+                        for (const char *q = ln; *q; q++) if (*q == ' ' && q[1] && q[1] != ' ') last = q + 1;
+                        fn = last;
+                    }
+                }
+                if (k_strcmp(fn, ".") == 0 || k_strcmp(fn, "..") == 0) continue;
+                char lbl[88], href[160];
+                k_strcpy(lbl, entry_dir ? "[PASTA] " : "[BAIXAR] ");
+                int rem_l = (int)sizeof(lbl) - (int)k_strlen(lbl) - 1;
+                if (rem_l > 0) k_strncpy(lbl + k_strlen(lbl), fn, (uint32_t)rem_l);
+                k_strcpy(href, base_dir);
+                int rem_h = (int)sizeof(href) - (int)k_strlen(href) - 3;
+                if (rem_h > 0) k_strncpy(href + k_strlen(href), fn, (uint32_t)rem_h);
+                if (entry_dir && k_strlen(href) + 1 < sizeof(href)) k_strcat(href, "/");
+                add_item(BITEM_LINK, 16, y, 540, 20, lbl, href);
+                y += 24;
+                shown++;
+            }
+            if (shown == 0) add_item(BITEM_TEXT, 16, y, 520, 20, "(Pasta vazia)", NULL);
+            k_strcpy(g_status, "FTP LIST concluido");
+        } else {
+            /* Downloaded file via FTP -> save to /EXE/<name> or RAMFS */
+            const char *fn = full + 6;
+            for (const char *q = fn; *q; q++) if (*q == '/' && q[1]) fn = q + 1;
+            char clean_fn[32];
+            k_strncpy(clean_fn, fn[0] ? fn : "DOWNLOAD.BIN", sizeof(clean_fn));
+            char save_path[48];
+            bool saved = false;
+            if (fat32_is_mounted()) {
+                fat32_mkdir("/EXE");
+                k_strcpy(save_path, "/EXE/");
+                k_strcat(save_path, clean_fn);
+                saved = fat32_write_file(save_path, dst, rx_len);
+            }
+            if (!saved) {
+                k_strncpy(save_path, clean_fn, sizeof(save_path));
+                saved = ramfs_write(save_path, dst, rx_len, false);
+            }
+            k_strcpy(t->title, "FTP Download");
+            char msg[88], sb[16];
+            k_utoa(rx_len, sb, 10);
+            k_strcpy(msg, saved ? "Salvo em " : "Baixado (nao gravavel): ");
+            k_strcat(msg, save_path); k_strcat(msg, " ("); k_strcat(msg, sb); k_strcat(msg, " B)");
+            add_item(BITEM_H1, 16, 18, 560, 32, "Download FTP Concluido!", NULL);
+            add_item(saved ? BITEM_BADGE_OK : BITEM_BADGE_WARN, 16, 60, 560, 26, msg, NULL);
+            add_item(BITEM_LINK, 16, 102, 260, 22, "Abrir no Portador .EXE ->", "app:exeport");
+            add_item(BITEM_LINK, 16, 132, 260, 22, "<- Voltar para pasta FTP", base_dir[0] ? base_dir : "about:home");
+            k_strcpy(g_status, msg);
+        }
+        if (dl_buf) kfree(dl_buf);
         return;
     }
 
@@ -2736,10 +2906,18 @@ static void navigate_internal(const char *target, bool record_hist, int redir_de
     k_strcpy(g_status, is_https ? "Handshake TLS 1.2..." : "Carregando via HTTP/1.1...");
 
     if (!net_http_download(full, (uint8_t *)g_raw, BR_RAW_CAP - 1U, &rx_len, &http_code, true, false)) {
+        if (no_scheme && is_ip_or_local) {
+            /* LAN IP had no HTTP server -> auto-fallback cleanly to FTP! */
+            k_strcpy(full, "ftp://");
+            k_strncpy(full + 6, tr, sizeof(full) - 6);
+            k_strncpy(t->url, full, sizeof(t->url));
+            g_url_len = (int)k_strlen(t->url);
+            goto ftp_run;
+        }
         clear_tab_tls(t);
         g_item_count = 0; g_content_h = 0; t->scroll_y = 0;
         k_strcpy(t->title, is_https ? "Erro TLS/HTTPS" : "Erro HTTP");
-        const char *err = is_https ? tls_get_last_info()->error_msg : "Falha DNS/TCP ao acessar servidor.";
+        const char *err = is_https ? tls_get_last_info()->error_msg : net_get_last_tcp_err();
         k_strncpy(g_status, err, sizeof(g_status));
         add_item(BITEM_H1, 16, 20, 540, 34, "Nao foi possivel abrir o site", NULL);
         add_item(BITEM_CODE, 16, 60, 560, 24, full, NULL);

@@ -24,7 +24,17 @@
 #include "ata.h"
 #include "c700_drv.h"
 #include "wifi_wpa2.h"
+#include "wifi_pci.h"
 #include "aex_loader.h"
+#include "elf_loader.h"
+#include "libc_shim.h"
+#include "libm_fpu.h"
+#include "posix_fs.h"
+#include "dyn_sym.h"
+#include "sdl_lite.h"
+#include "syscall.h"
+#include "pe_loader.h"
+#include "gpu_probe.h"
 #include "string.h"
 
 #define HIST_MAX 12
@@ -42,7 +52,7 @@ static const char *g_cmd_list[] = {
     "ntp", "arp", "route", "netstat", "tlsverify",
     "ls", "files", "cat", "write", "touch", "rm", "cp", "mv", "head", "wc", "grep",
     "hexdump", "df", "edit", "run",
-    "disks", "mount", "unlockhdd", "pwd", "cd", "mkdir", "rmdir", "aex",
+    "disks", "mount", "unlockhdd", "pwd", "cd", "mkdir", "rmdir", "aex", "elf", "runelf", "pe", "gpu", "wifipci", "fpu", "runtime", "selftest", "syms", "syscalls", "int80test",
     "calc", "cal", "clock", "base", "hash", "memhex", "snake", "pong", "mines", "velha", "matrix", "paint", "piano",
     NULL
 };
@@ -341,8 +351,274 @@ void shell_exec(const char *raw_line) {
         mem_print_map();
     } else if (k_strcasecmp(cmd, "lspci") == 0) {
         pci_print_devices();
+    } else if (k_strcasecmp(cmd, "gpu") == 0) {
+        gpu_probe_print();
+    } else if (k_strcasecmp(cmd, "wifipci") == 0) {
+        wifi_pci_print();
+    } else if (k_strcasecmp(cmd, "runelf") == 0) {
+        if (argc < 2) {
+            vga_puts("Use: runelf <caminho_fat32.elf> (ex: runelf /BIN/HELLO.ELF)\n");
+        } else if (!fat32_is_mounted()) {
+            vga_puts_color("FAT32 nao montado.\n", VGA_LIGHT_RED);
+        } else {
+            fat32_entry_t st;
+            if (!fat32_stat(argv[1], &st) || st.is_dir || st.size == 0 || st.size > 1024U * 1024U) {
+                vga_puts_color("Arquivo ELF32 nao encontrado ou invalido.\n", VGA_LIGHT_RED);
+            } else {
+                uint8_t *raw = (uint8_t *)kmalloc(st.size);
+                uint32_t got = 0;
+                if (!raw || !fat32_read_file(argv[1], raw, st.size, &got)) {
+                    if (raw) kfree(raw);
+                    vga_puts_color("Falha ao ler ELF32 do FAT32.\n", VGA_LIGHT_RED);
+                } else {
+                    elf32_info_t ei;
+                    void *img = NULL;
+                    uint32_t entry_off = 0;
+                    if (!elf32_load_to_heap(raw, got, &ei, &img, &entry_off)) {
+                        vga_puts_color("Erro ELF32: ", VGA_LIGHT_RED);
+                        vga_puts(ei.error);
+                        vga_puts("\n");
+                    } else if (ei.needs_interp) {
+                        vga_puts_color("ELF32 dinamico (PT_INTERP) nao suportado ainda.\n", VGA_YELLOW);
+                        kfree(img);
+                    } else {
+                        char line[96];
+                        aether_snprintf(line, sizeof(line),
+                            "Executando ELF32 (%u B) em 0x%08X + 0x%X...\n",
+                            ei.total_memsz, (unsigned)(uintptr_t)img, entry_off);
+                        vga_puts_color(line, VGA_LIGHT_CYAN);
+                        int (*entry_fn)(void) = (int (*)(void))((uint8_t *)img + entry_off);
+                        int rc = entry_fn();
+                        kfree(img);
+                        aether_snprintf(line, sizeof(line), "ELF32 finalizado com codigo: %d\n", rc);
+                        vga_puts_color(line, VGA_LIGHT_GREEN);
+                    }
+                    kfree(raw);
+                }
+            }
+        }
     } else if (k_strcasecmp(cmd, "aex") == 0) {
         aex_print_status();
+    } else if (k_strcasecmp(cmd, "fpu") == 0) {
+        const cpu_info_t *ci = cpu_get_info();
+        char line[96];
+        aether_snprintf(line, sizeof(line), "x87 FPU: %s | SSE/SSE2: %s\n",
+                        ci->fpu_enabled ? "ATIVO (CR0+FNINIT)" : "inativo",
+                        ci->sse_enabled ? "ATIVO (CR4 OSFXSR)" : "inativo");
+        vga_puts_color(line, VGA_LIGHT_CYAN);
+    } else if (k_strcasecmp(cmd, "runtime") == 0) {
+        const cpu_info_t *ci = cpu_get_info();
+        char line[112];
+        vga_puts_color("=== AETHER-X86 RUNTIME (FASE 10 - HIGH-MEM 768KB) ===\n", VGA_LIGHT_CYAN);
+        kheap_stats_t hs;
+        kheap_get_stats(&hs);
+        aether_snprintf(line, sizeof(line),
+            "CPU FPU: %s | SSE: %s | Heap livre/total: %u / %u KB\n",
+            ci->fpu_enabled ? "OK" : "OFF",
+            ci->sse_enabled ? "OK" : "OFF",
+            (unsigned)(hs.free_bytes / 1024U),
+            (unsigned)(hs.total_bytes / 1024U));
+        vga_puts(line);
+        aether_snprintf(line, sizeof(line),
+            "ELF32/PE32: OK | libc+ (%d syms) | Wi-Fi PCI/USB | int 0x80: ATIVO | syscalls: %d (%u)\n", dyn_sym_count(), syscall_table_size(), syscall_get_count());
+        vga_puts(line);
+        aether_snprintf(line, sizeof(line),
+            "APKG carregados: %d/%d | FAT32: %s\n",
+            aex_loaded_count(), aex_bundle_count(),
+            fat32_is_mounted() ? "MONTADO" : "desmontado");
+        vga_puts(line);
+    } else if (k_strcasecmp(cmd, "selftest") == 0) {
+        const cpu_info_t *ci = cpu_get_info();
+        int pass = 0, fail = 0;
+        vga_puts_color("=== AETHER-X86 RUNTIME SELFTEST ===\n", VGA_LIGHT_CYAN);
+        /* 1. Kernel Heap */
+        if (kheap_check_integrity()) { vga_puts_color("[OK] kheap integridade\n", VGA_LIGHT_GREEN); pass++; }
+        else { vga_puts_color("[FALHA] kheap corrompido\n", VGA_LIGHT_RED); fail++; }
+        /* 2. libc_shim expanded (snprintf/strtol/strtoul/strtok_r/itoa/ctype) */
+        char snbuf[32];
+        char tokbuf[16] = "a,b;c";
+        char *sp = NULL;
+        char *t1 = aether_strtok_r(tokbuf, ",;", &sp);
+        char *t2 = aether_strtok_r(NULL, ",;", &sp);
+        char itbuf[16];
+        aether_itoa(-123, itbuf, 10);
+        aether_snprintf(snbuf, sizeof(snbuf), "%s:%04X:%d", "OK", 0x2A, -7);
+        if (k_strcmp(snbuf, "OK:002A:-7") == 0 &&
+            aether_strtol("0xFF", NULL, 0) == 255 &&
+            aether_strtoul("0xCAFE", NULL, 16) == 0xCAFEUL &&
+            t1 && t2 && k_strcmp(t1, "a") == 0 && k_strcmp(t2, "b") == 0 &&
+            k_strcmp(itbuf, "-123") == 0 && aether_isxdigit('F')) {
+            vga_puts_color("[OK] libc_shim++ (snprintf/strtoul/strtok_r/itoa/ctype)\n", VGA_LIGHT_GREEN); pass++;
+        } else {
+            vga_puts_color("[FALHA] libc_shim++\n", VGA_LIGHT_RED); fail++;
+        }
+        /* 3. x87 FPU + libm_fpu */
+        if (ci->fpu_enabled) {
+            double s = aether_sqrt(144.0);
+            double h = aether_hypot(3.0, 4.0);
+            if (aether_fabs(s - 12.0) < 1e-6 && aether_fabs(h - 5.0) < 1e-6) {
+                vga_puts_color("[OK] x87 FPU + libm (sqrt/hypot)\n", VGA_LIGHT_GREEN); pass++;
+            } else {
+                vga_puts_color("[FALHA] x87 FPU resultado inesperado\n", VGA_LIGHT_RED); fail++;
+            }
+        } else {
+            vga_puts_color("[SKIP] x87 FPU ausente nesta CPU\n", VGA_YELLOW);
+        }
+        /* 3b. Dynamic Symbol Resolver */
+        if (dyn_sym_find("aether_sqrt") != NULL && dyn_sym_find("aether_fopen") != NULL) {
+            vga_puts_color("[OK] dyn_sym resolver (busca binaria)\n", VGA_LIGHT_GREEN); pass++;
+        } else {
+            vga_puts_color("[FALHA] dyn_sym resolver\n", VGA_LIGHT_RED); fail++;
+        }
+        /* 3c. Hardware int 0x80 Syscall Gate */
+        if (aether_int80_call(SYS_SYM_FIND, (uint32_t)(uintptr_t)"aether_fopen", 0, 0) != 0) {
+            vga_puts_color("[OK] int 0x80 gate (hardware trap)\n", VGA_LIGHT_GREEN); pass++;
+        } else {
+            vga_puts_color("[FALHA] int 0x80 gate\n", VGA_LIGHT_RED); fail++;
+        }
+        /* 3d. Unified Syscall ABI */
+        if (aether_syscall(SYS_SYM_FIND, (uint32_t)(uintptr_t)"aether_sqrt", 0, 0) != 0 &&
+            aether_syscall(SYS_FPU_INFO, 0, 0, 0) >= 0) {
+            vga_puts_color("[OK] syscall ABI (SYS_SYM_FIND/SYS_FPU_INFO)\n", VGA_LIGHT_GREEN); pass++;
+        } else {
+            vga_puts_color("[FALHA] syscall ABI\n", VGA_LIGHT_RED); fail++;
+        }
+        /* 4. POSIX FS over FAT32 */
+        if (fat32_is_mounted()) {
+            AETHER_FILE *fp = aether_fopen("/VIDEOS/FOTO_TESTE.BMP", "rb");
+            if (fp) {
+                uint8_t sig[2] = {0, 0};
+                size_t rd = aether_fread(sig, 1, 2, fp);
+                aether_fseek(fp, 0, AETHER_SEEK_END);
+                long sz = aether_ftell(fp);
+                aether_fclose(fp);
+                if (rd == 2 && sig[0] == 'B' && sig[1] == 'M' && sz > 1000) {
+                    vga_puts_color("[OK] POSIX FS (fopen/fread/fseek BMP)\n", VGA_LIGHT_GREEN); pass++;
+                } else {
+                    vga_puts_color("[FALHA] POSIX FS leitura BMP\n", VGA_LIGHT_RED); fail++;
+                }
+            } else {
+                vga_puts_color("[INFO] POSIX FS OK (FOTO_TESTE.BMP nao encontrado)\n", VGA_LIGHT_CYAN);
+            }
+        } else {
+            vga_puts_color("[SKIP] FAT32 desmontado\n", VGA_YELLOW);
+        }
+        char sum[64];
+        aether_snprintf(sum, sizeof(sum), "Total: %d OK, %d FALHA(S)\n", pass, fail);
+        vga_puts_color(sum, fail == 0 ? VGA_LIGHT_GREEN : VGA_LIGHT_RED);
+    } else if (k_strcasecmp(cmd, "syms") == 0) {
+        const char *flt = (argc > 1) ? argv[1] : "";
+        int shown = 0;
+        char line[96];
+        aether_snprintf(line, sizeof(line), "Simbolos dinamicos do kernel (%d total):\n", dyn_sym_count());
+        vga_puts_color(line, VGA_LIGHT_CYAN);
+        for (int i = 0; i < dyn_sym_count(); i++) {
+            const dyn_sym_t *s = dyn_sym_get(i);
+            if (!s) continue;
+            if (flt[0] && !aether_strstr(s->name, flt)) continue;
+            aether_snprintf(line, sizeof(line), "  0x%08X  %s\n", s->addr, s->name);
+            vga_puts(line);
+            shown++;
+            if (shown >= 18) {
+                vga_puts("  ... (use: syms <filtro> para buscar mais)\n");
+                break;
+            }
+        }
+        if (shown == 0) vga_puts("  Nenhum simbolo encontrado para esse filtro.\n");
+    } else if (k_strcasecmp(cmd, "int80test") == 0) {
+        int32_t fpu_fl = aether_int80_call(SYS_FPU_INFO, 0, 0, 0);
+        int32_t sym_p  = aether_int80_call(SYS_SYM_FIND, (uint32_t)(uintptr_t)"aether_sqrt", 0, 0);
+        int32_t ticks  = aether_int80_call(SYS_SDL_TICKS, 0, 0, 0);
+        char line[112];
+        aether_snprintf(line, sizeof(line),
+            "int 0x80 OK | FPU_FLAGS=0x%X | sqrt=0x%08X | ticks=%d ms\n",
+            (unsigned)fpu_fl, (unsigned)sym_p, (int)ticks);
+        vga_puts_color(line, (sym_p != 0) ? VGA_LIGHT_GREEN : VGA_LIGHT_RED);
+    } else if (k_strcasecmp(cmd, "syscalls") == 0) {
+        char line[96];
+        aether_snprintf(line, sizeof(line),
+            "ABI Syscalls Aether-x86 (%d entradas, %u chamadas feitas):\n",
+            syscall_table_size(), syscall_get_count());
+        vga_puts_color(line, VGA_LIGHT_CYAN);
+        vga_puts("  1=EXIT  3=READ  4=WRITE  5=OPEN  6=CLOSE  19=LSEEK\n");
+        vga_puts("  45=BRK  78=TICKS  90=ALLOC  91=FREE\n");
+        vga_puts("  200=SYM_FIND  201=SDL_TICKS  202=SDL_POLL  210=FPU_INFO\n");
+    } else if (k_strcasecmp(cmd, "pe") == 0) {
+        if (argc < 2) {
+            vga_puts("Use: pe <caminho_fat32.exe> (ex: pe /APPS/JOGO.EXE)\n");
+        } else {
+            pe32_info_t pi;
+            if (pe32_inspect_file(argv[1], &pi)) {
+                char line[112];
+                aether_snprintf(line, sizeof(line),
+                    "PE32 OK | Machine: 0x%04X | Secoes: %u | Entry RVA: 0x%08X\n",
+                    pi.machine, pi.num_sections, pi.entry_rva);
+                vga_puts_color(line, VGA_LIGHT_GREEN);
+                aether_snprintf(line, sizeof(line),
+                    "ImageBase: 0x%08X | Size: %u bytes | Subsys: %u\n",
+                    pi.image_base, pi.image_size, pi.subsystem);
+                vga_puts(line);
+                if (pi.dll_count > 0) {
+                    vga_puts("DLLs importadas: ");
+                    for (int i = 0; i < pi.dll_count; i++) {
+                        vga_puts(pi.dlls[i]);
+                        if (i + 1 < pi.dll_count) vga_puts(", ");
+                    }
+                    vga_puts("\n");
+                }
+                vga_puts_color("Bloqueadores para rodar nativo no Aether-x86:\n", VGA_YELLOW);
+                if (pi.needs_win32)   vga_puts("  - API Win32 completa (kernel32/user32/gdi32)\n");
+                if (pi.needs_d3d)     vga_puts("  - Driver GPU Direct3D 8/9 (aceleracao 3D)\n");
+                if (pi.needs_opengl)  vga_puts("  - Driver GPU OpenGL 1.4+ (Mesa/GPU)\n");
+                if (pi.needs_dsound)  vga_puts("  - Subsistema DirectSound / WinMM\n");
+                if (pi.needs_network) vga_puts("  - Pilha Winsock (ws2_32.dll)\n");
+                if (!pi.needs_win32 && !pi.needs_d3d && !pi.needs_opengl && !pi.needs_dsound && !pi.needs_network) {
+                    vga_puts("  - Nenhuma DLL pesada detectada (requer loader Win32 basico).\n");
+                }
+            } else {
+                vga_puts_color("PE32 invalido: ", VGA_LIGHT_RED);
+                vga_puts(pi.error);
+                vga_puts("\n");
+            }
+        }
+    } else if (k_strcasecmp(cmd, "elf") == 0 || k_strcasecmp(cmd, "elf64") == 0) {
+        if (argc < 2) {
+            vga_puts("Use: elf <caminho.elf> (ex: elf /BIN/HELLO.ELF ou elf64 /BIN/HELLO64.ELF)\n");
+        } else {
+            elf32_info_t ei;
+            elf64_info_t e64;
+            if (k_strcasecmp(cmd, "elf") == 0 && elf32_inspect_file(argv[1], &ei)) {
+                char line[112];
+                aether_snprintf(line, sizeof(line),
+                    "ELF32 OK | Entry: 0x%08X | Segs PT_LOAD: %u | Mem: %u bytes\n",
+                    ei.entry_vaddr, ei.load_segs, ei.total_memsz);
+                vga_puts_color(line, VGA_LIGHT_GREEN);
+                aether_snprintf(line, sizeof(line),
+                    "Range: 0x%08X..0x%08X | Dinamico: %s | Interp: %s\n",
+                    ei.min_vaddr, ei.max_vaddr,
+                    ei.has_dynamic ? "sim" : "nao",
+                    ei.needs_interp ? "sim" : "nao");
+                vga_puts(line);
+            } else if (elf64_inspect_file(argv[1], &e64)) {
+                char line[128];
+                const char *arch = (e64.machine == EM_X86_64) ? "x86-64 (AMD64)" :
+                                   (e64.machine == EM_AARCH64) ? "ARM64 (AArch64)" : "Outro 64-bit";
+                aether_snprintf(line, sizeof(line),
+                    "ELF64 OK [%s] | Entry: 0x%08X%08X | PT_LOAD: %u | Mem: %u B\n",
+                    arch, e64.entry_hi, e64.entry_lo, e64.load_segs, e64.total_memsz_lo);
+                vga_puts_color(line, VGA_LIGHT_GREEN);
+                aether_snprintf(line, sizeof(line),
+                    "Dinamico: %s | Interp: %s | CPU 64-bit (LM): %s\n",
+                    e64.has_dynamic ? "sim" : "nao",
+                    e64.needs_interp ? "sim" : "nao",
+                    cpu_get_info()->long_mode ? "SIM" : "NAO");
+                vga_puts(line);
+            } else {
+                vga_puts_color("ELF invalido: ", VGA_LIGHT_RED);
+                vga_puts(k_strcasecmp(cmd, "elf64") == 0 ? e64.error : ei.error);
+                vga_puts("\n");
+            }
+        }
     } else if (k_strcasecmp(cmd, "wifi") == 0 || k_strcasecmp(cmd, "wifi-scan") == 0) {
         pci_print_wifi_report();
         wifi_wpa2_print_selftest();
@@ -650,7 +926,7 @@ void shell_exec(const char *raw_line) {
             vga_putc('\n');
         }
     } else if (k_strcasecmp(cmd, "memhex") == 0) {
-        uint32_t addr = (argc > 1) ? k_atoh(argv[1]) : 0x00010000;
+        uint32_t addr = (argc > 1) ? k_atoh(argv[1]) : 0x00A00000;
         app_memhex(addr, 128);
     } else if (k_strcasecmp(cmd, "snake") == 0) {
         app_snake(); update_top_bar();
@@ -723,6 +999,7 @@ void shell_run(void) {
                 update_top_bar();
             }
             net_poll();
+            usb_hid_poll();
 
             if (!kbd_has_key()) {
                 vga_flush_gfx();

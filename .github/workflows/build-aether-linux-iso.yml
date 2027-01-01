@@ -1,0 +1,35 @@
+name: Build Aether Linux + Wine ISO
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'aether-linux/**'
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias de build (live-build / xorriso)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends live-build debootstrap xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools
+
+      - name: Gerar ISO Aether Linux + Wine (BIOS + UEFI64)
+        run: |
+          mkdir -p out
+          chmod +x aether-linux/build-aether-linux.sh aether-linux/aether-exe-launch.sh
+          sudo OUT_ISO="$(pwd)/out/aether-linux-wine-amd64.iso" bash aether-linux/build-aether-linux.sh
+          ls -lh out/
+
+      - name: Publicar ISO para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-linux-wine-amd64-iso
+          path: out/aether-linux-wine-amd64.iso
+          retention-days: 14

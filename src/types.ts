@@ -96,4 +96,4 @@ export interface DiskVideoMeta {
 }
 
 export type ImageVariant = 'built' | 'orig';
-export type StudioTab = 'emulator' | 'multiplayer' | 'youtube' | 'code' | 'build' | 'audit';
+export type StudioTab = 'emulator' | 'cs16' | 'ota' | 'multiplayer' | 'youtube' | 'code' | 'build' | 'audit';

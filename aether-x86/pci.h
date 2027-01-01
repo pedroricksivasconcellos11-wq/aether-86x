@@ -25,6 +25,7 @@ uint32_t pci_cfg_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
 uint16_t pci_cfg_read16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
 void     pci_cfg_write16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint16_t val);
 void     pci_enable_bus_master(const pci_device_t *dev);
+void     pci_wake_d0(const pci_device_t *dev);
 void     pci_scan(void);
 int      pci_get_count(void);
 const pci_device_t *pci_get_device(int index);

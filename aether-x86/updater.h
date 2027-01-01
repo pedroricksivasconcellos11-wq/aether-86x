@@ -7,8 +7,8 @@
 
 #include "types.h"
 
-#define AETHER_VERSION_STR  "3.14.0"
-#define AETHER_VERSION_CODE 420
+#define AETHER_VERSION_STR  "3.20.0"
+#define AETHER_VERSION_CODE 426
 
 typedef enum {
     OTA_STATUS_IDLE = 0,

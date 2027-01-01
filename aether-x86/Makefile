@@ -14,13 +14,15 @@ LDFLAGS = -m elf_i386 -T linker.ld -nostdlib
 
 C_SRCS = main.c string.c vga.c gfx.c idt.c timer.c keyboard.c mouse.c touch.c cpu.c \
          paging.c kheap.c sched.c pci.c ata.c disk.c fat32.c \
-         power.c hda.c rtl8139.c rtl8169.c usb_net.c wifi_wpa2.c net.c http_codec.c tls.c ramfs.c editor.c apps.c \
+         power.c hda.c rtl8139.c rtl8169.c usb_net.c wifi_wpa2.c wifi_pci.c net.c http_codec.c tls.c ramfs.c editor.c apps.c libc_shim.c libm_fpu.c posix_fs.c elf_loader.c dyn_sym.c sdl_lite.c syscall.c pe_loader.c gpu_probe.c \
          updater.c c700_drv.c aex_loader.c gui.c desktop.c shell.c
 OBJS   = kernel_entry.o isr.o switch.o $(C_SRCS:.c=.o)
 
 AEX_APPS = apps_aex/CALC.AEX apps_aex/MINICRAF.AEX apps_aex/EXTRA.AEX apps_aex/MORE.AEX \
            apps_aex/CHROME.AEX apps_aex/XPAPPS.AEX apps_aex/STUDIO.AEX apps_aex/VIDA.AEX \
-           apps_aex/PORT2.AEX apps_aex/WINRAR.AEX apps_aex/MPGAME.AEX
+           apps_aex/PORT2.AEX apps_aex/WINRAR.AEX apps_aex/MPGAME.AEX apps_aex/TOOLS.AEX \
+           apps_aex/ARCADE.AEX apps_aex/STORE.AEX apps_aex/APPS100.AEX apps_aex/CS.AEX \
+           apps_aex/EXEPORTR.AEX apps_aex/FOTOS.AEX doom_data/DOOM.AEX
 
 IMG      = aether-x86-c700.img
 UEFI_IMG = aether-x86-uefi-gpt.img
@@ -146,6 +148,71 @@ apps_aex/MPGAME.AEX: app_mp_ext.o aex_crt.o aex.ld
 	$(LD) -m elf_i386 -T aex.ld -nostdlib app_mp_ext.o aex_crt.o -o mpgame.elf
 	$(OBJCOPY) -O binary mpgame.elf $@
 
+apps_aex/TOOLS.AEX: app_tools_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_tools_ext.o aex_crt.o -o tools.elf
+	$(OBJCOPY) -O binary tools.elf $@
+
+apps_aex/ARCADE.AEX: app_arcade_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_arcade_ext.o aex_crt.o -o arcade.elf
+	$(OBJCOPY) -O binary arcade.elf $@
+
+apps_aex/STORE.AEX: app_store_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_store_ext.o aex_crt.o -o store.elf
+	$(OBJCOPY) -O binary store.elf $@
+
+app_100_ext.o: app_100_ext.c app100_core.h app100_cat0.h app100_cat1.h app100_cat2.h app100_cat3.h app100_cat4.h aex_abi.h
+	$(CC) $(AEX_CFLAGS) -c app_100_ext.c -o app_100_ext.o
+
+apps_aex/APPS100.AEX: app_100_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_100_ext.o aex_crt.o -o apps100.elf
+	$(OBJCOPY) -O binary apps100.elf $@
+
+app_cs_ext.o: app_cs_ext.c aex_abi.h keyboard.h string.h
+	$(CC) $(AEX_CFLAGS) -c app_cs_ext.c -o app_cs_ext.o
+
+apps_aex/CS.AEX: app_cs_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_cs_ext.o aex_crt.o -o cs.elf
+	$(OBJCOPY) -O binary cs.elf $@
+
+app_exeport_ext.o: app_exeport_ext.c aex_abi.h keyboard.h string.h
+	$(CC) $(AEX_CFLAGS) -c app_exeport_ext.c -o app_exeport_ext.o
+
+apps_aex/EXEPORTR.AEX: app_exeport_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_exeport_ext.o aex_crt.o -o exeportr.elf
+	$(OBJCOPY) -O binary exeportr.elf $@
+
+app_fotos_ext.o: app_fotos_ext.c aex_abi.h keyboard.h string.h
+	$(CC) $(AEX_CFLAGS) -c app_fotos_ext.c -o app_fotos_ext.o
+
+apps_aex/FOTOS.AEX: app_fotos_ext.o aex_crt.o aex.ld
+	@mkdir -p apps_aex
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_fotos_ext.o aex_crt.o -o fotos.elf
+	$(OBJCOPY) -O binary fotos.elf $@
+
+app_doom_ext.o: app_doom_ext.c doom_src/PureDOOM.h aex_abi.h
+	$(CC) $(AEX_CFLAGS) -w -c app_doom_ext.c -o app_doom_ext.o
+
+doom_data/DOOM.AEX: app_doom_ext.o aex_crt.o aex.ld
+	@mkdir -p doom_data
+	$(LD) -m elf_i386 -T aex.ld -nostdlib app_doom_ext.o aex_crt.o -o doom.elf
+	$(OBJCOPY) -O binary doom.elf $@
+
+bin_elf/HELLO.ELF: hello_elf.c hello_elf.ld
+	@mkdir -p bin_elf
+	$(CC) -m32 -march=i486 -ffreestanding -nostdlib -nostdinc -fno-builtin -fno-stack-protector -fPIE -Os -c hello_elf.c -o hello_elf.o
+	$(LD) -m elf_i386 -T hello_elf.ld -nostdlib --no-warn-rwx-segments hello_elf.o -o $@
+
+bin_elf/HELLO64.ELF: hello64_elf.c hello64_elf.ld
+	@mkdir -p bin_elf
+	$(CC) -m64 -ffreestanding -nostdlib -nostdinc -fno-builtin -fno-stack-protector -mno-red-zone -Os -c hello64_elf.c -o hello64_elf.o
+	$(LD) -m elf_x86_64 -T hello64_elf.ld -nostdlib --no-warn-rwx-segments hello64_elf.o -o $@
+
 kernel.elf: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o kernel.elf
 
@@ -155,30 +222,30 @@ kernel.bin: kernel.elf
 apkg.bin: $(AEX_APPS) mkapkg.py
 	python3 mkapkg.py apkg.bin $(AEX_APPS)
 
-$(IMG): boot.bin vbe_setup.bin kernel.bin apkg.bin
+$(IMG): boot.bin vbe_setup.bin kernel.bin apkg.bin doom_data/DOOM.AEX apps_aex/APPS100.AEX bin_elf/HELLO.ELF bin_elf/HELLO64.ELF
 	@BSIZE=$$(wc -c < boot.bin); \
 	if [ "$$BSIZE" -ne 512 ]; then echo "ERRO: boot.bin deve ter exatamente 512 bytes (tem $$BSIZE)"; exit 1; fi
 	@VSIZE=$$(wc -c < vbe_setup.bin); \
-	echo "VBE setup size: $$VSIZE bytes (max 2048 bytes / 4 setores em LBA 1900)"; \
+	echo "VBE/Stage-2 size: $$VSIZE bytes (max 2048 bytes / 4 setores em LBA 2700)"; \
 	if [ "$$VSIZE" -gt 2048 ]; then echo "ERRO: vbe_setup.bin excedeu 4 setores!"; exit 1; fi
 	@KSIZE=$$(wc -c < kernel.bin); \
-	echo "Kernel size: $$KSIZE bytes (max 393216 bytes / 768 setores)"; \
-	if [ "$$KSIZE" -gt 393216 ]; then echo "ERRO: kernel.bin excedeu 768 setores!"; exit 1; fi
+	echo "Kernel size: $$KSIZE bytes (max 786432 bytes / 1536 setores em 0x00A00000)"; \
+	if [ "$$KSIZE" -gt 786432 ]; then echo "ERRO: kernel.bin excedeu 1536 setores!"; exit 1; fi
 	@ASIZE=$$(wc -c < apkg.bin); \
-	echo "APKG bundle size: $$ASIZE bytes (max 524288 bytes em LBA 800)"; \
+	echo "APKG bundle size: $$ASIZE bytes (max 524288 bytes em LBA 1600)"; \
 	if [ "$$ASIZE" -gt 524288 ]; then echo "ERRO: apkg.bin excedeu 512 KB!"; exit 1; fi
-	dd if=/dev/zero of=$(IMG) bs=512 count=69632 status=none
+	dd if=/dev/zero of=$(IMG) bs=512 count=71680 status=none
 	dd if=boot.bin of=$(IMG) bs=512 count=1 conv=notrunc status=none
 	dd if=kernel.bin of=$(IMG) bs=512 seek=1 conv=notrunc status=none
-	dd if=apkg.bin of=$(IMG) bs=512 seek=800 conv=notrunc status=none
-	dd if=vbe_setup.bin of=$(IMG) bs=512 seek=1900 conv=notrunc status=none
+	dd if=apkg.bin of=$(IMG) bs=512 seek=1600 conv=notrunc status=none
+	dd if=vbe_setup.bin of=$(IMG) bs=512 seek=2700 conv=notrunc status=none
 	python3 mkfat32.py $(IMG)
 	python3 mkota_cfg.py $(IMG) kernel.bin apkg.bin updater.h
 	@echo "=============================================================="
-	@echo "  $(IMG) gerado com sucesso (34 MB: Boot + APKG + FAT32 + OTA)!"
+	@echo "  $(IMG) gerado com sucesso (35 MB: High-Mem 768KB Kernel + APKG + FAT32@4096 + OTA)!"
 	@echo "=============================================================="
 
-$(UEFI_IMG): BOOTIA32.EFI BOOTX64.EFI kernel.bin apkg.bin mkgpt.py
+$(UEFI_IMG): BOOTIA32.EFI BOOTX64.EFI kernel.bin apkg.bin doom_data/DOOM.AEX apps_aex/APPS100.AEX mkgpt.py
 	python3 mkgpt.py $(UEFI_IMG) BOOTIA32.EFI BOOTX64.EFI kernel.bin apkg.bin
 	@echo "=============================================================="
 	@echo "  $(UEFI_IMG) gerado com sucesso (36 MB: GPT + EFI IA32/X64)!"
@@ -189,6 +256,6 @@ run: $(IMG)
 	  -netdev user,id=n0 -device rtl8139,netdev=n0
 
 clean:
-	rm -f *.o *.elf *.bin BOOTIA32.EFI BOOTX64.EFI $(IMG) $(UEFI_IMG) apps_aex/*.AEX
+	rm -f *.o *.elf *.bin BOOTIA32.EFI BOOTX64.EFI $(IMG) $(UEFI_IMG) apps_aex/*.AEX doom_data/DOOM.AEX
 
 .PHONY: all run clean

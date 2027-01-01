@@ -159,6 +159,109 @@ static uint32_t       g_f32_prev_size = 0;
 static int            g_f32_prev_sel = -1;
 static bool           g_f32_renaming = false;
 static char           g_f32_ren_buf[FAT32_MAX_NAME];
+
+/* "Abrir com..." modal state for Explorador de Arquivos (WIN_FILES) */
+#define OPENWITH_MAX 6
+typedef struct {
+    win_app_t   app;
+    const char *name;
+    const char *desc;
+    const char *aex_name; /* optional .AEX module for AEX_OP_OPEN */
+} openwith_opt_t;
+
+static bool           g_ow_open = false;
+static char           g_ow_file[FAT32_MAX_NAME];
+static openwith_opt_t g_ow_opts[OPENWITH_MAX];
+static int            g_ow_count = 0;
+
+static bool str_ends_ci(const char *s, const char *suf) {
+    if (!s || !suf) return false;
+    int sl = (int)k_strlen(s), fl = (int)k_strlen(suf);
+    if (sl < fl) return false;
+    for (int i = 0; i < fl; i++) {
+        char a = k_toupper(s[sl - fl + i]);
+        char b = k_toupper(suf[i]);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool is_image_ext(const char *name) {
+    return str_ends_ci(name, ".BMP") || str_ends_ci(name, ".JPG") ||
+           str_ends_ci(name, ".JPEG") || str_ends_ci(name, ".PPM") ||
+           str_ends_ci(name, ".TGA");
+}
+
+static void openwith_add(win_app_t app, const char *name, const char *desc, const char *aex_name) {
+    if (g_ow_count >= OPENWITH_MAX) return;
+    g_ow_opts[g_ow_count].app = app;
+    g_ow_opts[g_ow_count].name = name;
+    g_ow_opts[g_ow_count].desc = desc;
+    g_ow_opts[g_ow_count].aex_name = aex_name;
+    g_ow_count++;
+}
+
+static void openwith_show_for(const char *fname) {
+    if (!fname || !fname[0]) return;
+    k_strncpy(g_ow_file, fname, sizeof(g_ow_file) - 1U);
+    g_ow_count = 0;
+    if (is_image_ext(fname)) {
+        openwith_add(WIN_FOTOS,   "Visualizador de Fotos", "BMP/JPG/PPM/TGA real + zoom/rotacao", "FOTOS.AEX");
+        openwith_add(WIN_PAINT,   "AetherPaint 32-bit",    "Abrir editor de desenho", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar bytes da imagem", NULL);
+        openwith_add(WIN_NOTEPAD, "Bloco de Notas",        "Ver conteudo bruto como texto", NULL);
+    } else if (str_ends_ci(fname, ".TXT") || str_ends_ci(fname, ".C") || str_ends_ci(fname, ".H") ||
+               str_ends_ci(fname, ".MD") || str_ends_ci(fname, ".INI") || str_ends_ci(fname, ".CFG") ||
+               str_ends_ci(fname, ".LOG") || str_ends_ci(fname, ".CSV") || str_ends_ci(fname, ".JSON") ||
+               str_ends_ci(fname, ".XML") || str_ends_ci(fname, ".HTM") || str_ends_ci(fname, ".HTML")) {
+        openwith_add(WIN_NOTEPAD, "Bloco de Notas",        "Editar texto simples", NULL);
+        openwith_add(WIN_WORDPAD, "WordPad",               "Abrir como documento formatado", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Ver bytes em hexadecimal", NULL);
+    } else if (str_ends_ci(fname, ".ZIP") || str_ends_ci(fname, ".RAR") || str_ends_ci(fname, ".TAR") ||
+               str_ends_ci(fname, ".GZ") || str_ends_ci(fname, ".7Z")) {
+        openwith_add(WIN_WINRAR,  "AetherRAR (WinRAR)",    "Extrair / inspecionar arquivo compactado", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Ver cabecalho binario", NULL);
+    } else if (str_ends_ci(fname, ".WAD")) {
+        openwith_add(WIN_DOOM,    "DOOM Real (id Software)","Executar motor PureDOOM com WAD", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar lumps do arquivo WAD", NULL);
+    } else if (str_ends_ci(fname, ".SMC") || str_ends_ci(fname, ".SFC")) {
+        openwith_add(WIN_ARCADE,  "SNES Arcade Emulator",  "Abrir ROM no emulador SNES", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar cabecalho ROM", NULL);
+    } else if (str_ends_ci(fname, ".EXE") || str_ends_ci(fname, ".COM") || str_ends_ci(fname, ".DLL")) {
+        openwith_add(WIN_EXEPORTR,"AetherEXE Portador",    "Analisar PE32/DOS e gerar stub .AEX", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar cabecalho MZ/PE", NULL);
+    } else if (str_ends_ci(fname, ".AEX")) {
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar cabecalho AEX1", NULL);
+        openwith_add(WIN_NOTEPAD, "Bloco de Notas",        "Ver strings do modulo", NULL);
+    } else if (str_ends_ci(fname, ".AEV")) {
+        openwith_add(WIN_BROWSER, "AetherChrome / Player", "Reproduzir video .AEV no player", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Ver estrutura do video .AEV", NULL);
+    } else {
+        openwith_add(WIN_NOTEPAD, "Bloco de Notas",        "Abrir como texto", NULL);
+        openwith_add(WIN_HEXVIEW, "Inspetor Hexadecimal",  "Inspecionar bytes do arquivo", NULL);
+        openwith_add(WIN_FOTOS,   "Visualizador de Fotos", "Tentar decodificar como imagem", "FOTOS.AEX");
+    }
+    g_ow_open = true;
+}
+
+static void open_app(win_app_t app);
+static void notepad_load_file(const char *name);
+static void openwith_launch_opt(const openwith_opt_t *opt) {
+    if (!opt) return;
+    g_ow_open = false;
+    if (opt->app == WIN_FOTOS) {
+        open_app(WIN_FOTOS);
+        aex_sub_open("FOTOS.AEX", 0, g_ow_file);
+        k_strcpy(g_f32_msg, "Aberto no Visualizador de Fotos");
+    } else if (opt->app == WIN_NOTEPAD) {
+        notepad_load_file(g_ow_file);
+        open_app(WIN_NOTEPAD);
+        k_strcpy(g_f32_msg, "Aberto no Bloco de Notas");
+    } else {
+        open_app(opt->app);
+        k_strcpy(g_f32_msg, "Abrindo aplicativo selecionado...");
+    }
+}
 static bool           g_hdd_modal = false;
 static int            g_hdd_modal_dev = 0;
 
@@ -179,7 +282,7 @@ static bool      g_ota_editing = false;
 static int       g_ota_edit_len = 0;
 
 /* ---------------- Desktop Icons & User Folders ---------------- */
-#define DESK_BUILTIN_COUNT 17
+#define DESK_BUILTIN_COUNT 25
 #define DESK_MAX_FOLDERS   12
 #define DESK_MAX_ITEMS     (DESK_BUILTIN_COUNT + DESK_MAX_FOLDERS)
 #define DESK_CFG_MAGIC     0x4445534BU /* "DESK" */
@@ -216,6 +319,14 @@ static const dicon_t g_icons[DESK_BUILTIN_COUNT] = {
     { WIN_PORT2,     false, "Ports GitHub", RGB(22, 101, 52) },
     { WIN_WINRAR,    false, "AetherRAR",    RGB(88, 28, 135) },
     { WIN_MPGAME,    false, "Jogos Online", RGB(37, 99, 235) },
+    { WIN_TOOLS,     false, "Ferramentas",  RGB(16, 185, 129) },
+    { WIN_ARCADE,    false, "SNES Arcade",  RGB(124, 58, 237) },
+    { WIN_STORE,     false, "Downloads",    RGB(37, 99, 235)  },
+    { WIN_DOOM,      false, "DOOM Real",    RGB(185, 28, 28)  },
+    { WIN_CENTENA,   false, "100 Apps+",    RGB(2, 132, 199)  },
+    { WIN_CS,        false, "CS Clone IA",  RGB(217, 119, 6)  },
+    { WIN_EXEPORTR,  false, "Portador EXE", RGB(79, 70, 229)  },
+    { WIN_FOTOS,     false, "Fotos & Cam",  RGB(14, 165, 233) },
 };
 
 static int           g_icon_x[DESK_BUILTIN_COUNT];
@@ -341,7 +452,8 @@ static void desk_load(void) {
     desk_cfg_t cfg;
     uint32_t n = 0;
     if (!fat32_read_file("DESK.CFG", &cfg, (uint32_t)sizeof(cfg), &n)) return;
-    if (n < 12 || cfg.magic != DESK_CFG_MAGIC) return;
+    if (n < (uint32_t)sizeof(cfg) || cfg.magic != DESK_CFG_MAGIC ||
+        cfg.bcount != DESK_BUILTIN_COUNT) return;
     int bc = cfg.bcount <= DESK_BUILTIN_COUNT ? cfg.bcount : DESK_BUILTIN_COUNT;
     for (int i = 0; i < bc; i++) {
         int x = cfg.bx[i], y = cfg.by[i];
@@ -512,7 +624,15 @@ static void win_toggle_maximize(int wi) {
     }
 }
 
+static int top_win_index(void);
+
+static void gui_release_pointer_lock(void) {
+    if (mouse_is_pointer_lock()) mouse_set_pointer_lock(false, 0, 0);
+    if (gfx_is_cursor_hidden()) gfx_set_cursor_hidden(false);
+}
+
 static void focus_win(int wi) {
+    if (wi != top_win_index()) gui_release_pointer_lock();
     int pos = -1;
     for (int i = 0; i < g_zcount; i++) {
         if (g_zorder[i] == wi) { pos = i; break; }
@@ -534,6 +654,7 @@ static int top_win_index(void) {
 }
 
 static void close_win(int wi) {
+    gui_release_pointer_lock();
     g_wins[wi].open = false;
     int pos = -1;
     for (int i = 0; i < g_zcount; i++) {
@@ -598,9 +719,17 @@ static const search_cat_t g_app_catalog[] = {
     { "Campo Minado", "jogo minas campo", WIN_MINES, false },
     { "Jogo da Velha", "jogo velha x o", WIN_VELHA, false },
     { "Jogo da Vida (Win32 C)", "jogo vida life conway automato celular win32", WIN_VIDA, false },
-    { "Ports GitHub (8 Jogos)", "port github sokoban asteroids xadrez chess raycaster reversi connect4 wordle hangman mit", WIN_PORT2, false },
+    { "Ports GitHub (15 Jogos)", "port github sokoban asteroids xadrez chess raycaster reversi connect4 wordle hangman peg solitaire blackjack sudoku maze bfs mastermind puzzle mit", WIN_PORT2, false },
     { "AetherRAR (WinRAR)", "winrar rar zip tar gz compactador extrair descompactar arquivo backup", WIN_WINRAR, false },
-    { "Jogos Online Multiplayer (PvP)", "multiplayer online batalha naval velha snake connect4 pvp github rede", WIN_MPGAME, false },
+    { "Jogos Online P2P (8 Jogos)", "multiplayer online p2p lan udp batalha naval velha snake connect4 reversi resta um forca wordle github", WIN_MPGAME, false },
+    { "Ferramentas GitHub (15 Tools)", "ferramentas tools base64 sha256 md5 aes regex tinyexpr json brainfuck qr qrcode hashmap uuid crc32 hex rot13 sort primos romano github", WIN_TOOLS, false },
+    { "DOOM Real (id Software 1993)", "doom real original wad id software puredoom e1m1 fps jogo", WIN_DOOM, false },
+    { "Emulador SNES & Atalho DOOM", "snes super nintendo emulador smc sfc rom arcade jogos doom", WIN_ARCADE, false },
+    { "Central de Downloads (Loja)", "download baixar loja store http doom wad snes rom smc sfc apps rede", WIN_STORE, false },
+    { "100 Apps+ Suite (Centena)", "100 apps jogos matematica cripto financeiro som fisica tabela periodica hda", WIN_CENTENA, false },
+    { "CS 1.6 Clone (Demo IA)", "counter strike cs clone demo ia raycaster fps dust2", WIN_CS, false },
+    { "AetherEXE Portador (.EXE)", "portar exe win32 pe32 dos com dll analisador compatibilidade converter aex", WIN_EXEPORTR, false },
+    { "Visualizador de Fotos & Cam", "fotos imagem bmp jpg jpeg ppm tga visualizador galeria camera webcam uvc", WIN_FOTOS, false },
     { "3D Pinball - Space", "jogo pinball mesa", WIN_PINBALL, false },
     { "Paciencia (Solitaire)", "jogo cartas paciencia", WIN_SOLITAIRE, false },
     { "FreeCell", "jogo cartas freecell", WIN_FREECELL, false },
@@ -658,6 +787,7 @@ static void start_rebuild_search(void) {
 }
 
 static void start_open_menu(bool open) {
+    if (open) gui_release_pointer_lock();
     g_start_open = open;
     g_submenu = SUBMENU_NONE;
     g_ctx_open = false;
@@ -745,6 +875,7 @@ static void notepad_load_file(const char *name) {
 }
 
 static void open_app(win_app_t app) {
+    gui_release_pointer_lock();
     g_start_open = false;
 
     for (int i = 0; i < GUI_MAX_WINS; i++) {
@@ -867,11 +998,11 @@ static void open_app(win_app_t app) {
             break;
         case WIN_PORT2:
             if (!aex_get_meta("PORT2.AEX", w->title, &w->w, &w->h)) {
-                k_strcpy(w->title, "Ports GitHub (8 MIT/Unlic)");
-                w->w = 508; w->h = 412;
+                k_strcpy(w->title, "Ports GitHub (15 Jogos .AEX)");
+                w->w = 640; w->h = 468;
             }
-            w->x = 196 + cascade;
-            w->y = 48 + cascade;
+            w->x = 172 + cascade;
+            w->y = 38 + cascade;
             break;
         case WIN_WINRAR:
             if (!aex_get_meta("WINRAR.AEX", w->title, &w->w, &w->h)) {
@@ -883,11 +1014,77 @@ static void open_app(win_app_t app) {
             break;
         case WIN_MPGAME:
             if (!aex_get_meta("MPGAME.AEX", w->title, &w->w, &w->h)) {
-                k_strcpy(w->title, "Jogos Online Multiplayer");
-                w->w = 568; w->h = 436;
+                k_strcpy(w->title, "Jogos Online P2P (8 GitHub)");
+                w->w = 644; w->h = 472;
             }
-            w->x = 180 + cascade;
+            w->x = 160 + cascade;
+            w->y = 32 + cascade;
+            break;
+        case WIN_TOOLS:
+            if (!aex_get_meta("TOOLS.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "Ferramentas GitHub (15/15)");
+                w->w = 640; w->h = 468;
+            }
+            w->x = 184 + cascade;
+            w->y = 42 + cascade;
+            break;
+        case WIN_ARCADE:
+            if (!aex_get_meta("ARCADE.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "DOOM 3D & Emulador SNES");
+                w->w = 640; w->h = 468;
+            }
+            w->x = 172 + cascade;
+            w->y = 34 + cascade;
+            break;
+        case WIN_STORE:
+            if (!aex_get_meta("STORE.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "Central de Downloads");
+                w->w = 640; w->h = 468;
+            }
+            w->x = 192 + cascade;
             w->y = 40 + cascade;
+            break;
+        case WIN_DOOM:
+            if (!aex_get_meta("DOOM.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "DOOM (id Software - Real)");
+                w->w = 640; w->h = 436;
+            }
+            w->x = 152 + cascade;
+            w->y = 26 + cascade;
+            break;
+        case WIN_CENTENA:
+            if (!aex_get_meta("APPS100.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "100 Apps+ Suite (.AEX)");
+                w->w = 640; w->h = 468;
+            }
+            w->x = 160 + cascade;
+            w->y = 30 + cascade;
+            break;
+        case WIN_CS:
+            if (!aex_get_meta("CS.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "CS 1.6 Clone (Demo IA - Nao e Valve)");
+                w->w = 640; w->h = 468;
+            } else {
+                k_strcpy(w->title, "CS 1.6 Clone (Demo IA - Nao e Valve)");
+            }
+            w->x = 148 + cascade;
+            w->y = 24 + cascade;
+            break;
+        case WIN_EXEPORTR:
+            if (!aex_get_meta("EXEPORTR.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "AetherEXE - Portador .EXE");
+                w->w = 640; w->h = 468;
+            }
+            w->x = 176 + cascade;
+            w->y = 34 + cascade;
+            break;
+        case WIN_FOTOS:
+            if (!aex_get_meta("FOTOS.AEX", w->title, &w->w, &w->h)) {
+                k_strcpy(w->title, "Fotos & Camera UVC");
+                w->w = 648; w->h = 458;
+            }
+            w->x = 142 + cascade;
+            w->y = 28 + cascade;
             break;
         case WIN_DEVMGR:
             devmgr_get_meta(w->title, &w->w, &w->h);
@@ -1154,6 +1351,59 @@ static void draw_pixel_icon(int ix, int iy, int idx, bool selected, bool hovered
             gfx_fill_rounded_rect(bx + 7, by + 23, 28, 13, 4, RGB(248, 250, 252));
             gfx_fill_circle(bx + 13, by + 29, 2, RGB(22, 163, 74));
             gfx_fill_circle(bx + 29, by + 29, 2, RGB(220, 38, 38));
+        } else if (ic->app == WIN_TOOLS) {
+            /* Crisp wrench + gear tool icon */
+            gfx_fill_circle(bx + 21, by + 21, 12, RGB(226, 232, 240));
+            gfx_fill_circle(bx + 21, by + 21, 6, RGB(16, 185, 129));
+            gfx_fill_rect(bx + 18, by + 7, 6, 28, RGB(241, 245, 249));
+            gfx_fill_rect(bx + 7, by + 18, 28, 6, RGB(241, 245, 249));
+            gfx_fill_circle(bx + 21, by + 21, 4, RGB(15, 23, 42));
+        } else if (ic->app == WIN_ARCADE) {
+            /* Crisp gamepad / DOOM icon */
+            gfx_fill_rounded_rect(bx + 6, by + 13, 30, 18, 6, RGB(248, 250, 252));
+            gfx_fill_rect(bx + 11, by + 19, 8, 4, RGB(30, 41, 59));
+            gfx_fill_rect(bx + 13, by + 17, 4, 8, RGB(30, 41, 59));
+            gfx_fill_circle(bx + 27, by + 19, 2, RGB(220, 38, 38));
+            gfx_fill_circle(bx + 31, by + 23, 2, RGB(124, 58, 237));
+        } else if (ic->app == WIN_STORE) {
+            /* Crisp download arrow + tray icon */
+            gfx_fill_rect(bx + 18, by + 8, 6, 16, RGB(248, 250, 252));
+            gfx_fill_rect(bx + 12, by + 19, 18, 4, RGB(248, 250, 252));
+            gfx_fill_rect(bx + 15, by + 23, 12, 3, RGB(248, 250, 252));
+            gfx_fill_rect(bx + 9, by + 29, 24, 5, RGB(74, 222, 128));
+        } else if (ic->app == WIN_DOOM) {
+            /* Classic bold DOOM emblem */
+            gfx_fill_rounded_rect(bx + 5, by + 8, 32, 26, 4, RGB(127, 29, 29));
+            gfx_draw_text_bold(bx + 8, by + 14, "DM", RGB(253, 224, 71));
+            gfx_fill_rect(bx + 10, by + 28, 22, 3, RGB(239, 68, 68));
+        } else if (ic->app == WIN_CENTENA) {
+            /* Colorful 2x2 App Suite Matrix + 100+ badge */
+            gfx_fill_rounded_rect(bx + 7,  by + 7,  13, 13, 3, RGB(56, 189, 248));
+            gfx_fill_rounded_rect(bx + 22, by + 7,  13, 13, 3, RGB(34, 197, 94));
+            gfx_fill_rounded_rect(bx + 7,  by + 22, 13, 13, 3, RGB(250, 204, 21));
+            gfx_fill_rounded_rect(bx + 22, by + 22, 13, 13, 3, RGB(168, 85, 247));
+            gfx_fill_rect(bx + 10, by + 12, 7, 3, RGB(255, 255, 255));
+            gfx_fill_rect(bx + 25, by + 12, 7, 3, RGB(255, 255, 255));
+            gfx_fill_rect(bx + 27, by + 10, 3, 7, RGB(255, 255, 255));
+        } else if (ic->app == WIN_CS) {
+            /* Counter-Strike tactical crosshair + CS badge */
+            gfx_fill_rounded_rect(bx + 5, by + 8, 32, 26, 4, RGB(15, 23, 42));
+            gfx_draw_text_bold(bx + 10, by + 14, "CS", RGB(250, 204, 21));
+            gfx_line(bx + 26, by + 14, bx + 35, by + 14, RGB(74, 222, 128));
+            gfx_line(bx + 30, by + 10, bx + 30, by + 18, RGB(74, 222, 128));
+        } else if (ic->app == WIN_EXEPORTR) {
+            /* EXE -> AEX converter badge */
+            gfx_fill_rounded_rect(bx + 5, by + 8, 32, 26, 4, RGB(30, 27, 75));
+            gfx_draw_text_bold(bx + 7, by + 14, "EXE", RGB(125, 211, 252));
+            gfx_fill_rect(bx + 10, by + 29, 22, 3, RGB(74, 222, 128));
+        } else if (ic->app == WIN_FOTOS) {
+            /* Photo viewer icon: sky, sun, mountain */
+            gfx_fill_rounded_rect(bx + 4, by + 7, 34, 28, 4, RGB(248, 250, 252));
+            gfx_fill_rect(bx + 6, by + 9, 30, 22, RGB(56, 189, 248));
+            gfx_fill_circle(bx + 14, by + 15, 3, RGB(250, 204, 21));
+            gfx_fill_rect(bx + 6, by + 25, 30, 6, RGB(22, 163, 74));
+            gfx_fill_rect(bx + 16, by + 20, 12, 6, RGB(21, 128, 61));
+            gfx_fill_rect(bx + 19, by + 17, 6, 4, RGB(22, 101, 52));
         } else {
             gfx_draw_text_bold(bx + 10, by + 13, ">_", RGB(74, 222, 128));
         }
@@ -1183,7 +1433,8 @@ static void draw_app_files(int cx, int cy, int cw, int ch) {
     draw_ui_btn(cx + 224, cy + 5, 56, 24, "Renom.",  RGB(241, 245, 249), RGB(30, 58, 138));
     draw_ui_btn(cx + 284, cy + 5, 56, 24, "Copiar",  RGB(241, 245, 249), RGB(30, 58, 138));
     draw_ui_btn(cx + 344, cy + 5, 58, 24, "Excluir", RGB(254, 226, 226), RGB(153, 27, 27));
-    draw_ui_btn(cx + 406, cy + 5, 54, 24, "Editar",  RGB(224, 242, 254), RGB(14, 116, 144));
+    draw_ui_btn(cx + 406, cy + 5, 48, 24, "Editar",  RGB(224, 242, 254), RGB(14, 116, 144));
+    draw_ui_btn(cx + 458, cy + 5, 68, 24, "Abr.Com", RGB(219, 234, 254), RGB(30, 58, 138));
 
     bool mounted = fat32_is_mounted();
     fat32_vol_info_t vi;
@@ -1346,6 +1597,30 @@ static void draw_app_files(int cx, int cy, int cw, int ch) {
 
     gfx_draw_text(cx + 10, cy + ch - 20, g_f32_msg, RGB(71, 85, 105));
 
+    if (g_ow_open) {
+        int mw = 396;
+        int mh = 68 + g_ow_count * 38 + 38;
+        int mx = cx + (cw - mw) / 2;
+        int my = cy + (ch - mh) / 2;
+        if (mx < cx + 8) mx = cx + 8;
+        if (my < cy + 36) my = cy + 36;
+        gfx_fill_rect(mx + 4, my + 4, mw, mh, RGB(15, 23, 42));
+        gfx_fill_rect(mx, my, mw, mh, RGB(248, 250, 252));
+        gfx_rect(mx, my, mw, mh, RGB(37, 99, 235));
+        gfx_fill_rect(mx + 1, my + 1, mw - 2, 28, RGB(30, 58, 138));
+        gfx_draw_text_bold(mx + 10, my + 7, "Abrir com...", RGB(255, 255, 255));
+        gfx_draw_text_bold(mx + 12, my + 36, g_ow_file, RGB(15, 23, 42));
+        gfx_draw_text(mx + 12, my + 52, "Aplicativos compativeis:", RGB(100, 116, 139));
+        for (int i = 0; i < g_ow_count; i++) {
+            int ry = my + 68 + i * 38;
+            gfx_fill_rect(mx + 10, ry, mw - 20, 32, RGB(255, 255, 255));
+            gfx_rect(mx + 10, ry, mw - 20, 32, RGB(203, 213, 225));
+            gfx_draw_text_bold(mx + 18, ry + 3, g_ow_opts[i].name, RGB(30, 58, 138));
+            gfx_draw_text(mx + 18, ry + 17, g_ow_opts[i].desc, RGB(71, 85, 105));
+        }
+        draw_ui_btn(mx + mw - 92, my + mh - 30, 80, 22, "Cancelar", RGB(226, 232, 240), RGB(15, 23, 42));
+    }
+
     if (g_hdd_modal) {
         int mw = 390, mh = 136;
         int mx = cx + (cw - mw) / 2, my = cy + (ch - mh) / 2;
@@ -1476,9 +1751,19 @@ static void draw_app_net_ota(int cx, int cy, int cw, int ch) {
     k_strcat(line, "  GW: "); k_strcat(line, gwb);
     k_strcat(line, "  DNS: "); k_strcat(line, dnsb);
     gfx_draw_text(cx + 22, cy + 56, line, (nc->ip != 0 && net_link_up()) ? RGB(21, 128, 61) : RGB(180, 83, 9));
-    gfx_draw_text(cx + 22, cy + 74,
-                  net_link_up() ? "Estado: LINK CONECTADO (UP)" : "Estado: Sem cabo ou aguardando Ancoragem USB",
-                  net_link_up() ? RGB(22, 163, 74) : RGB(185, 28, 28));
+    {
+        uint32_t txp = 0, rxp = 0, arp = 0;
+        uint8_t phy = 0;
+        char macb[24], dline[88], nb[12];
+        net_get_debug_counts(&txp, &rxp, &arp, &phy);
+        k_format_mac(nc->mac, macb);
+        k_strcpy(dline, net_link_up() ? "LINK UP | MAC " : "SEM LINK | MAC ");
+        k_strcat(dline, macb);
+        k_strcat(dline, " | TX "); k_utoa(txp, nb, 10); k_strcat(dline, nb);
+        k_strcat(dline, " RX "); k_utoa(rxp, nb, 10); k_strcat(dline, nb);
+        k_strcat(dline, " PHY 0x"); k_utoa(phy, nb, 16); k_strcat(dline, nb);
+        gfx_draw_text(cx + 22, cy + 74, dline, net_link_up() ? RGB(22, 163, 74) : RGB(185, 28, 28));
+    }
 
     /* Connection triggers */
     draw_ui_btn(cx + 14,  cy + 104, 250, 26, "Acordar Celular USB + DHCP", RGB(209, 250, 229), RGB(6, 95, 70));
@@ -1626,7 +1911,8 @@ static void draw_wallpaper(int sw, int ws_h) {
 
     uint32_t *bb = gfx_backbuffer();
     size_t wp_bytes = (size_t)sw * (size_t)ws_h * sizeof(uint32_t);
-    if (!g_wp_cache && cpu_get_info()->ram_usable_kb >= 65536U && sw <= 1280 && ws_h <= 800) {
+    if (!g_wp_cache && cpu_get_info()->ram_usable_kb >= 65536U &&
+        sw <= 1920 && ws_h <= 1080 && (uint64_t)wp_bytes <= 9U * 1024U * 1024U) {
         g_wp_cache = (uint32_t *)kmalloc(wp_bytes);
         g_wp_cached_id = -1;
     }
@@ -1740,6 +2026,63 @@ static inline int clamp_popup_x(int x, int w, int sw) {
     return x;
 }
 
+static void draw_win_client_contents(const gui_win_t *w, int cx, int cy, int cw, int ch, bool act) {
+    gfx_rect(cx - 1, cy - 1, cw + 2, ch + 2, act ? RGB(180, 212, 245) : RGB(148, 163, 184));
+    gfx_set_clip(cx, cy, cw, ch);
+    switch (w->app) {
+        case WIN_BROWSER: aex_sub_draw("CHROME.AEX", WIN_BROWSER, cx, cy, cw, ch, act ? 1 : 0); break;
+        case WIN_FILES:   draw_app_files(cx, cy, cw, ch); break;
+        case WIN_NOTEPAD: draw_app_notepad(cx, cy, cw, ch); break;
+        case WIN_CALC:    aex_draw("CALC.AEX", cx, cy, cw, ch); break;
+        case WIN_PAINT:
+        case WIN_MINES:
+        case WIN_VELHA:   aex_sub_draw("STUDIO.AEX", w->app, cx, cy, cw, ch, 0); break;
+        case WIN_MONITOR: draw_app_monitor(cx, cy, cw, ch); break;
+        case WIN_NET_OTA: draw_app_net_ota(cx, cy, cw, ch); break;
+        case WIN_MINICRAFT: aex_draw("MINICRAF.AEX", cx, cy, cw, ch); break;
+        case WIN_TETRIS:
+        case WIN_FLAPPY:
+        case WIN_PIANO:
+        case WIN_STOPWATCH:
+        case WIN_CONVERTER: aex_sub_draw("EXTRA.AEX", w->app, cx, cy, cw, ch, 0); break;
+        case WIN_SNAKE:
+        case WIN_2048:
+        case WIN_BREAKOUT:
+        case WIN_PONG:
+        case WIN_HEXVIEW:
+        case WIN_CALENDAR:
+        case WIN_FRACTAL:
+        case WIN_BENCH:     aex_sub_draw("MORE.AEX", w->app, cx, cy, cw, ch, 0); break;
+        case WIN_VIDA:      aex_draw("VIDA.AEX", cx, cy, cw, ch); break;
+        case WIN_PORT2:     aex_draw("PORT2.AEX", cx, cy, cw, ch); break;
+        case WIN_WINRAR:    aex_draw("WINRAR.AEX", cx, cy, cw, ch); break;
+        case WIN_MPGAME:    aex_draw("MPGAME.AEX", cx, cy, cw, ch); break;
+        case WIN_TOOLS:     aex_draw("TOOLS.AEX", cx, cy, cw, ch); break;
+        case WIN_ARCADE:    aex_draw("ARCADE.AEX", cx, cy, cw, ch); break;
+        case WIN_STORE:     aex_draw("STORE.AEX", cx, cy, cw, ch); break;
+        case WIN_DOOM:      aex_draw("DOOM.AEX", cx, cy, cw, ch); break;
+        case WIN_CENTENA:   aex_draw("APPS100.AEX", cx, cy, cw, ch); break;
+        case WIN_CS:        aex_draw("CS.AEX", cx, cy, cw, ch); break;
+        case WIN_EXEPORTR:  aex_draw("EXEPORTR.AEX", cx, cy, cw, ch); break;
+        case WIN_FOTOS:     aex_draw("FOTOS.AEX", cx, cy, cw, ch); break;
+        case WIN_DEVMGR:    devmgr_draw(cx, cy, cw, ch); break;
+        case WIN_WIFI:      wifi_gui_draw(cx, cy, cw, ch); break;
+        default:            aex_sub_draw("XPAPPS.AEX", w->app, cx, cy, cw, ch, 0); break;
+    }
+    gfx_reset_clip();
+}
+
+static bool render_focused_client(int wi, int mx, int my, cursor_style_t cursor_style) {
+    if (wi < 0 || wi >= GUI_MAX_WINS) return false;
+    const gui_win_t *w = &g_wins[wi];
+    if (!w->open || w->minimized) return false;
+    int cx, cy, cw, ch;
+    win_client_rect(w, &cx, &cy, &cw, &ch);
+    draw_win_client_contents(w, cx, cy, cw, ch, true);
+    gfx_present_rect(cx, cy, cw, ch, mx, my, cursor_style);
+    return true;
+}
+
 /* ---------------- Full Frame Render (ETAPA 3: Win7 Aero) ---------------- */
 static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
     int sw = gfx_width();
@@ -1806,41 +2149,7 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
         /* Client Area */
         int cx, cy, cw, ch;
         win_client_rect(w, &cx, &cy, &cw, &ch);
-        gfx_rect(cx - 1, cy - 1, cw + 2, ch + 2, act ? RGB(180, 212, 245) : RGB(148, 163, 184));
-        gfx_set_clip(cx, cy, cw, ch);
-        switch (w->app) {
-            case WIN_BROWSER: aex_sub_draw("CHROME.AEX", WIN_BROWSER, cx, cy, cw, ch, act ? 1 : 0); break;
-            case WIN_FILES:   draw_app_files(cx, cy, cw, ch); break;
-            case WIN_NOTEPAD: draw_app_notepad(cx, cy, cw, ch); break;
-            case WIN_CALC:    aex_draw("CALC.AEX", cx, cy, cw, ch); break;
-            case WIN_PAINT:
-            case WIN_MINES:
-            case WIN_VELHA:   aex_sub_draw("STUDIO.AEX", w->app, cx, cy, cw, ch, 0); break;
-            case WIN_MONITOR: draw_app_monitor(cx, cy, cw, ch); break;
-            case WIN_NET_OTA:   draw_app_net_ota(cx, cy, cw, ch); break;
-            case WIN_MINICRAFT: aex_draw("MINICRAF.AEX", cx, cy, cw, ch); break;
-            case WIN_TETRIS:
-            case WIN_FLAPPY:
-            case WIN_PIANO:
-            case WIN_STOPWATCH:
-            case WIN_CONVERTER: aex_sub_draw("EXTRA.AEX", w->app, cx, cy, cw, ch, 0); break;
-            case WIN_SNAKE:
-            case WIN_2048:
-            case WIN_BREAKOUT:
-            case WIN_PONG:
-            case WIN_HEXVIEW:
-            case WIN_CALENDAR:
-            case WIN_FRACTAL:
-            case WIN_BENCH:     aex_sub_draw("MORE.AEX", w->app, cx, cy, cw, ch, 0); break;
-            case WIN_VIDA:      aex_draw("VIDA.AEX", cx, cy, cw, ch); break;
-            case WIN_PORT2:     aex_draw("PORT2.AEX", cx, cy, cw, ch); break;
-            case WIN_WINRAR:    aex_draw("WINRAR.AEX", cx, cy, cw, ch); break;
-            case WIN_MPGAME:    aex_draw("MPGAME.AEX", cx, cy, cw, ch); break;
-            case WIN_DEVMGR:    devmgr_draw(cx, cy, cw, ch); break;
-            case WIN_WIFI:      wifi_gui_draw(cx, cy, cw, ch); break;
-            default:            aex_sub_draw("XPAPPS.AEX", w->app, cx, cy, cw, ch, 0); break;
-        }
-        gfx_reset_clip();
+        draw_win_client_contents(w, cx, cy, cw, ch, act);
 
         /* Bottom-right subtle resize grip dots */
         if (!w->maximized) {
@@ -2021,9 +2330,9 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
             }
 
             if (g_submenu >= SUBMENU_ACESSORIOS && g_submenu <= SUBMENU_SISTEMA) {
-                int l2_w = 240, l2_h = 420;
+                int l2_w = 246, l2_h = 450;
                 int l2_x = clamp_popup_x(l1_x + l1_w + 2, l2_w, sw);
-                int l2_y = l1_y - 40;
+                int l2_y = l1_y - 60;
                 if (l2_y < 4) l2_y = 4;
                 gfx_draw_shadow_soft(l2_x, l2_y, l2_w, l2_h);
                 gfx_fill_rect(l2_x, l2_y, l2_w, l2_h, RGB(255, 255, 255));
@@ -2044,13 +2353,14 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
                 }
                 gfx_fill_rect(l2_x + 8, l2_y + 130, l2_w - 16, 1, RGB(203, 213, 225));
 
-                static const char *acc_general[9] = {
+                static const char *acc_general[10] = {
                     "Bloco de Notas", "WordPad", "Paint", "Calculadora",
                     "Catalogo de Enderecos", "Prompt de Comando", "Explorador FAT32", "Sincronizar",
-                    "AetherRAR (WinRAR)"
+                    "AetherRAR (WinRAR)", "Ferramentas GitHub (15)"
                 };
-                for (int i = 0; i < 9; i++) {
-                    gfx_draw_text(l2_x + 12, l2_y + 142 + i * 30, acc_general[i], i == 8 ? RGB(88, 28, 135) : RGB(15, 23, 42));
+                for (int i = 0; i < 10; i++) {
+                    uint32_t col = (i == 8) ? RGB(88, 28, 135) : (i == 9) ? RGB(21, 128, 61) : RGB(15, 23, 42);
+                    gfx_draw_text(l2_x + 12, l2_y + 142 + i * 30, acc_general[i], col);
                 }
 
                 if (g_submenu == SUBMENU_ENTRETENIMENTO) {
@@ -2116,8 +2426,8 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
                     "Snake Pro", "2048 Puzzle",
                     "Breakout Arcade", "Pong Classic",
                     "Jogo da Vida (Win32 C)",
-                    "Ports GitHub (8 Jogos)",
-                    "Jogos Online Multiplayer"
+                    "Ports GitHub (15 Jogos)",
+                    "Jogos Online P2P (8)"
                 };
                 for (int i = 0; i < 14; i++) {
                     gfx_draw_text_bold(l2_x + 12, l2_y + 10 + i * 28, jogos[i], i >= 7 ? RGB(21, 128, 61) : RGB(30, 58, 138));
@@ -2250,9 +2560,12 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
     draw_ui_btn(sw - 260, ty + 8, 36, 26, "Som", RGB(30, 58, 96), RGB(224, 242, 254));
 
     const c700_hw_t *chw = c700_get_hw();
+    const usb_wifi_info_t *uw = usb_wifi_get_info();
     const net_config_t *nc = net_get_config();
     bool net_on = (nc->ip != 0 && net_link_up());
-    uint32_t wf_col = (chw->wifi_ok && chw->wifi_rf_on) ? RGB(34, 197, 94) : (net_on ? RGB(56, 189, 248) : RGB(245, 158, 11));
+    uint32_t wf_col = ((chw->wifi_ok && chw->wifi_rf_on) || (uw && uw->present && uw->fw_ready))
+                      ? RGB(34, 197, 94)
+                      : ((uw && uw->present) || net_on ? RGB(56, 189, 248) : RGB(245, 158, 11));
     gfx_fill_rounded_rect_alpha(sw - 220, ty + 8, 58, 26, 3, RGB(30, 58, 96), 175);
     gfx_rect(sw - 220, ty + 8, 58, 26, RGB(100, 148, 196));
     gfx_fill_rect(sw - 215, ty + 23, 2, 4, wf_col);
@@ -2283,6 +2596,24 @@ static void render_desktop(int mx, int my, cursor_style_t cursor_style) {
 
 /* ---------------- Mouse Interactions per App ---------------- */
 
+static bool app_uses_xpapps(win_app_t app) {
+    if (app == WIN_NONE || app == WIN_BROWSER || app == WIN_FILES ||
+        app == WIN_NOTEPAD || app == WIN_CALC || app == WIN_PAINT ||
+        app == WIN_MINES || app == WIN_VELHA || app == WIN_MONITOR ||
+        app == WIN_NET_OTA || app == WIN_MINICRAFT ||
+        app == WIN_TETRIS || app == WIN_FLAPPY || app == WIN_PIANO ||
+        app == WIN_STOPWATCH || app == WIN_CONVERTER ||
+        (app >= WIN_SNAKE && app <= WIN_BENCH) ||
+        app == WIN_VIDA || app == WIN_PORT2 || app == WIN_WINRAR ||
+        app == WIN_MPGAME || app == WIN_TOOLS || app == WIN_ARCADE ||
+        app == WIN_STORE || app == WIN_DOOM || app == WIN_CENTENA ||
+        app == WIN_CS || app == WIN_EXEPORTR || app == WIN_FOTOS ||
+        app == WIN_DEVMGR || app == WIN_WIFI) {
+        return false;
+    }
+    return true;
+}
+
 static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style_t *cursor) {
     int cx, cy, cw, ch;
     win_client_rect(w, &cx, &cy, &cw, &ch);
@@ -2312,6 +2643,30 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
     if (w->app == WIN_MPGAME) {
         return aex_mouse("MPGAME.AEX", cx, cy, cw, ch, ms);
     }
+    if (w->app == WIN_TOOLS) {
+        return aex_mouse("TOOLS.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_ARCADE) {
+        return aex_mouse("ARCADE.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_STORE) {
+        return aex_mouse("STORE.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_DOOM) {
+        return aex_mouse("DOOM.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_CENTENA) {
+        return aex_mouse("APPS100.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_CS) {
+        return aex_mouse("CS.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_EXEPORTR) {
+        return aex_mouse("EXEPORTR.AEX", cx, cy, cw, ch, ms);
+    }
+    if (w->app == WIN_FOTOS) {
+        return aex_mouse("FOTOS.AEX", cx, cy, cw, ch, ms);
+    }
     if (w->app == WIN_DEVMGR) {
         return devmgr_handle_mouse(cx, cy, cw, ch, ms);
     }
@@ -2335,6 +2690,31 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
     if (w->app == WIN_CALC) {
         return aex_mouse("CALC.AEX", cx, cy, cw, ch, ms);
     } else if (w->app == WIN_FILES) {
+        if (g_ow_open) {
+            int mw = 396;
+            int mh = 68 + g_ow_count * 38 + 38;
+            int mx = cx + (cw - mw) / 2;
+            int my = cy + (ch - mh) / 2;
+            if (mx < cx + 8) mx = cx + 8;
+            if (my < cy + 36) my = cy + 36;
+            if (ms->right_pressed) { g_ow_open = false; return true; }
+            for (int i = 0; i < g_ow_count; i++) {
+                int ry = my + 68 + i * 38;
+                if (ms->x >= mx + 10 && ms->x < mx + mw - 10 && ms->y >= ry && ms->y < ry + 32) {
+                    openwith_launch_opt(&g_ow_opts[i]);
+                    return true;
+                }
+            }
+            if (ms->x >= mx + mw - 92 && ms->x < mx + mw - 12 &&
+                ms->y >= my + mh - 30 && ms->y < my + mh - 8) {
+                g_ow_open = false;
+                return true;
+            }
+            if (ms->x < mx || ms->x >= mx + mw || ms->y < my || ms->y >= my + mh) {
+                g_ow_open = false;
+            }
+            return true;
+        }
         if (g_hdd_modal) {
             int mw = 390, mh = 136;
             int mx = cx + (cw - mw) / 2, my = cy + (ch - mh) / 2;
@@ -2392,13 +2772,17 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
                 int idx = (ms->y - (box_y + 4)) / 22;
                 if (idx >= 0 && idx < g_f32_count) {
                     g_f32_renaming = false;
-                    if (idx == g_file_sel && g_f32_entries[idx].is_dir) {
+                    bool was_sel = (idx == g_file_sel);
+                    g_file_sel = idx;
+                    if (ms->right_pressed && !g_f32_entries[idx].is_dir) {
+                        openwith_show_for(g_f32_entries[idx].name);
+                        return true;
+                    }
+                    if (!ms->right_pressed && was_sel && g_f32_entries[idx].is_dir) {
                         if (fat32_chdir(g_f32_entries[idx].name)) {
                             g_file_sel = 0; files_refresh();
                             k_strcpy(g_f32_msg, "Pasta aberta");
                         }
-                    } else {
-                        g_file_sel = idx;
                     }
                 }
                 return true;
@@ -2414,6 +2798,10 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
                             } else {
                                 k_strncpy(g_f32_msg, fat32_get_last_err(), sizeof(g_f32_msg) - 1U);
                             }
+                        } else if (is_image_ext(se->name)) {
+                            open_app(WIN_FOTOS);
+                            aex_sub_open("FOTOS.AEX", 0, se->name);
+                            k_strcpy(g_f32_msg, "Imagem aberta em Fotos");
                         } else {
                             notepad_load_file(se->name);
                             open_app(WIN_NOTEPAD);
@@ -2500,10 +2888,18 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
                     }
                     return true;
                 }
-                if (ms->x >= cx + 406 && ms->x < cx + 460) { /* Editar */
+                if (ms->x >= cx + 406 && ms->x < cx + 454) { /* Editar */
                     if (g_file_sel >= 0 && g_file_sel < g_f32_count && !g_f32_entries[g_file_sel].is_dir) {
                         notepad_load_file(g_f32_entries[g_file_sel].name);
                         open_app(WIN_NOTEPAD);
+                    }
+                    return true;
+                }
+                if (ms->x >= cx + 458 && ms->x < cx + 526) { /* Abr.Com */
+                    if (g_file_sel >= 0 && g_file_sel < g_f32_count && !g_f32_entries[g_file_sel].is_dir) {
+                        openwith_show_for(g_f32_entries[g_file_sel].name);
+                    } else {
+                        k_strcpy(g_f32_msg, "Selecione um arquivo para Abrir com.");
                     }
                     return true;
                 }
@@ -2519,6 +2915,15 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
         } else {
             if (ms->x >= list_x && ms->x < list_x + list_w && ms->y >= box_y + 4) {
                 g_file_sel = (ms->y - (box_y + 4)) / 22;
+                if (ms->right_pressed) {
+                    int s2 = 0;
+                    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+                        const ramfs_file_t *f = ramfs_get(i);
+                        if (!f || !f->used) continue;
+                        if (s2 == g_file_sel) { openwith_show_for(f->name); break; }
+                        s2++;
+                    }
+                }
                 return true;
             }
             int shown = 0, real_idx = -1;
@@ -2530,7 +2935,16 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
             }
             if (real_idx >= 0 && ms->y >= cy + 5 && ms->y < cy + 29) {
                 const ramfs_file_t *sf = ramfs_get(real_idx);
-                if ((ms->x >= cx + 6 && ms->x < cx + 54) || (ms->x >= cx + 406 && ms->x < cx + 460)) {
+                if (ms->x >= cx + 458 && ms->x < cx + 526) {
+                    openwith_show_for(sf->name);
+                    return true;
+                }
+                if (ms->x >= cx + 6 && ms->x < cx + 54 && is_image_ext(sf->name)) {
+                    open_app(WIN_FOTOS);
+                    aex_sub_open("FOTOS.AEX", 0, sf->name);
+                    return true;
+                }
+                if ((ms->x >= cx + 6 && ms->x < cx + 54) || (ms->x >= cx + 406 && ms->x < cx + 454)) {
                     notepad_load_file(sf->name);
                     open_app(WIN_NOTEPAD);
                     return true;
@@ -2606,12 +3020,6 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
             open_app(WIN_WIFI);
             return true;
         }
-        /* URL box click */
-        if (ms->x >= cx + 14 && ms->x < cx + cw - 14 && ms->y >= cy + 178 && ms->y < cy + 204) {
-            g_ota_editing = true;
-            return true;
-        }
-        g_ota_editing = false;
         /* Network Activation buttons */
         if (ms->y >= cy + 104 && ms->y < cy + 130) {
             if (ms->x >= cx + 14 && ms->x < cx + 264) {
@@ -2724,7 +3132,7 @@ static bool handle_app_mouse(gui_win_t *w, const mouse_state_t *ms, cursor_style
         return false;
     }
 
-    if (w->app != WIN_FILES && w->app != WIN_NOTEPAD && w->app != WIN_MONITOR &&
+    if (app_uses_xpapps(w->app) &&
         aex_sub_mouse("XPAPPS.AEX", w->app, cx, cy, cw, ch, ms, NULL)) {
         return true;
     }
@@ -2777,9 +3185,12 @@ bool gui_run(void) {
     uint32_t dhcp_next_ms = 0;
     uint8_t  dhcp_fails = 0;
     bool dirty = true;
+    bool client_dirty = false;
+    int  client_win = -1;
 
     while (!g_want_term) {
         mouse_poll();
+        usb_hid_poll();
         touch_poll();
         kbd_poll_fallback();
         net_poll();
@@ -2789,6 +3200,15 @@ bool gui_run(void) {
             bool is_online = (net_link_up() && net_get_config()->ip != 0);
             next_net_tick_ms = now_loop_ms + (is_online ? 6000U : 3000U);
             net_background_tick();
+            if (!fat32_is_mounted() && disk_refresh_usb()) {
+                if (fat32_init()) {
+                    files_refresh();
+                    if (usb_wifi_get_info()->present && !usb_wifi_get_info()->fw_ready) {
+                        (void)usb_wifi_bringup_and_scan();
+                    }
+                    dirty = true;
+                }
+            }
 
             if (!net_link_up()) {
                 dhcp_fails = 0;
@@ -2811,7 +3231,7 @@ bool gui_run(void) {
         uint32_t sec = timer_get_seconds();
         if (sec != last_sec) {
             last_sec = sec;
-            if (g_drag_win < 0 && g_resize_win < 0) dirty = true;
+            if (!dirty && !client_dirty && g_drag_win < 0 && g_resize_win < 0) dirty = true;
         }
 
         /* Continuous audio pump (Intel HDA 48kHz PCM + non-blocking PC Speaker) */
@@ -2823,35 +3243,41 @@ bool gui_run(void) {
             if (tw_tick >= 0 && g_drag_win < 0 && g_resize_win < 0) {
                 win_app_t tapp = g_wins[tw_tick].app;
                 uint32_t now_tick = timer_get_ms();
-                if (tapp == WIN_BROWSER && aex_sub_tick("CHROME.AEX", WIN_BROWSER, now_tick)) {
-                    dirty = true;
-                } else if (tapp == WIN_MINICRAFT && aex_tick("MINICRAF.AEX", now_tick)) {
-                    dirty = true;
-                } else if ((tapp == WIN_TETRIS || tapp == WIN_FLAPPY ||
-                            tapp == WIN_PIANO || tapp == WIN_STOPWATCH) &&
-                           aex_sub_tick("EXTRA.AEX", tapp, now_tick)) {
-                    dirty = true;
-                } else if (tapp >= WIN_SNAKE && tapp <= WIN_BENCH &&
-                           aex_sub_tick("MORE.AEX", tapp, now_tick)) {
-                    dirty = true;
-                } else if (tapp == WIN_VIDA && aex_tick("VIDA.AEX", now_tick)) {
-                    dirty = true;
-                } else if (tapp == WIN_PORT2 && aex_tick("PORT2.AEX", now_tick)) {
-                    dirty = true;
-                } else if (tapp == WIN_MPGAME && aex_tick("MPGAME.AEX", now_tick)) {
-                    dirty = true;
-                } else if (tapp != WIN_FILES && tapp != WIN_NOTEPAD && tapp != WIN_CALC &&
-                           tapp != WIN_PAINT && tapp != WIN_MINES && tapp != WIN_VELHA &&
-                           tapp != WIN_MONITOR && tapp != WIN_NET_OTA && tapp != WIN_DEVMGR &&
-                           tapp != WIN_WIFI && tapp != WIN_WINRAR && tapp != WIN_MPGAME &&
-                           aex_sub_tick("XPAPPS.AEX", tapp, now_tick)) {
-                    dirty = true;
+                bool tick_hit = false;
+                if (tapp == WIN_BROWSER && aex_sub_tick("CHROME.AEX", WIN_BROWSER, now_tick)) tick_hit = true;
+                else if (tapp == WIN_MINICRAFT && aex_tick("MINICRAF.AEX", now_tick)) tick_hit = true;
+                else if ((tapp == WIN_TETRIS || tapp == WIN_FLAPPY ||
+                          tapp == WIN_PIANO || tapp == WIN_STOPWATCH) &&
+                         aex_sub_tick("EXTRA.AEX", tapp, now_tick)) tick_hit = true;
+                else if (tapp >= WIN_SNAKE && tapp <= WIN_BENCH &&
+                         aex_sub_tick("MORE.AEX", tapp, now_tick)) tick_hit = true;
+                else if (tapp == WIN_VIDA && aex_tick("VIDA.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_PORT2 && aex_tick("PORT2.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_MPGAME && aex_tick("MPGAME.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_TOOLS && aex_tick("TOOLS.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_ARCADE && aex_tick("ARCADE.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_STORE && aex_tick("STORE.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_DOOM && aex_tick("DOOM.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_CENTENA && aex_tick("APPS100.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_CS && aex_tick("CS.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_EXEPORTR && aex_tick("EXEPORTR.AEX", now_tick)) tick_hit = true;
+                else if (tapp == WIN_FOTOS && aex_tick("FOTOS.AEX", now_tick)) tick_hit = true;
+                else if (app_uses_xpapps(tapp) && aex_sub_tick("XPAPPS.AEX", tapp, now_tick)) tick_hit = true;
+
+                if (tick_hit) {
+                    if (!dirty && !g_start_open && !g_ctx_open && !g_pz_open && !g_hdd_modal &&
+                        tw_tick == top_win_index()) {
+                        client_dirty = true;
+                        client_win = tw_tick;
+                    } else {
+                        dirty = true;
+                    }
                 }
             }
         }
 
         mouse_get_state(&ms);
-        bool mouse_moved = (ms.x != prev_mx || ms.y != prev_my);
+        bool mouse_moved = (ms.x != prev_mx || ms.y != prev_my || (ms.locked && (ms.dx != 0 || ms.dy != 0)));
         cursor_style_t next_cursor = CURSOR_ARROW;
 
         int sw = gfx_width(), sh = gfx_height();
@@ -3168,6 +3594,7 @@ bool gui_run(void) {
                         /* Show Desktop Sliver toggle */
                         start_open_menu(false);
                         if (!g_peek_all_min) {
+                            gui_release_pointer_lock();
                             for (int i = 0; i < GUI_MAX_WINS; i++) if (g_wins[i].open) g_wins[i].minimized = true;
                             g_peek_all_min = true;
                         } else {
@@ -3195,8 +3622,10 @@ bool gui_run(void) {
                             if (tx + tb_w > tray_x - 4) break;
                             if (ms.x >= tx && ms.x < tx + tb_w) {
                                 int tw = top_win_index();
-                                if (tw == i && !g_wins[i].minimized) g_wins[i].minimized = true;
-                                else { g_wins[i].minimized = false; g_peek_all_min = false; focus_win(i); }
+                                if (tw == i && !g_wins[i].minimized) {
+                                    gui_release_pointer_lock();
+                                    g_wins[i].minimized = true;
+                                } else { g_wins[i].minimized = false; g_peek_all_min = false; focus_win(i); }
                                 dirty = true;
                                 break;
                             }
@@ -3268,7 +3697,7 @@ bool gui_run(void) {
                         }
 
                         /* 2b. Level 2 Acessorios */
-                        int l2_h = 420;
+                        int l2_h = 450;
                         if (ms.x >= l2_x && ms.x < l2_x + l2_w && ms.y >= l2_y && ms.y < l2_y + l2_h) {
                             if (ms.y < l2_y + 130) {
                                 int idx = (ms.y - (l2_y + 8)) / 30;
@@ -3279,8 +3708,8 @@ bool gui_run(void) {
                                 dirty = true; goto frame_keys;
                             } else {
                                 int idx = (ms.y - (l2_y + 138)) / 30;
-                                win_app_t apps[9] = { WIN_NOTEPAD, WIN_WORDPAD, WIN_PAINT, WIN_CALC, WIN_ADDRESSBOOK, WIN_CMD, WIN_FILES, WIN_SYNC, WIN_WINRAR };
-                                if (idx >= 0 && idx < 9) open_app(apps[idx]);
+                                win_app_t apps[10] = { WIN_NOTEPAD, WIN_WORDPAD, WIN_PAINT, WIN_CALC, WIN_ADDRESSBOOK, WIN_CMD, WIN_FILES, WIN_SYNC, WIN_WINRAR, WIN_TOOLS };
+                                if (idx >= 0 && idx < 10) open_app(apps[idx]);
                                 start_open_menu(false); dirty = true; goto frame_keys;
                             }
                         }
@@ -3400,6 +3829,7 @@ bool gui_run(void) {
                 }
 
                 if (hit_w >= 0) {
+                    int prev_top_click = top_win_index();
                     focus_win(hit_w);
                     gui_win_t *w = &g_wins[hit_w];
 
@@ -3428,6 +3858,7 @@ bool gui_run(void) {
                             win_toggle_maximize(hit_w);
                             g_last_tb_win = -1;
                         } else if (ms.x >= bx_end - 92 && ms.x < bx_end - 66) {
+                            gui_release_pointer_lock();
                             w->minimized = true;
                             g_last_tb_win = -1;
                         } else {
@@ -3444,10 +3875,19 @@ bool gui_run(void) {
                                 g_snap_preview = 0;
                             }
                         }
+                        dirty = true;
                     } else {
-                        handle_app_mouse(w, &ms, &next_cursor);
+                        if (handle_app_mouse(w, &ms, &next_cursor)) {
+                            if (prev_top_click == hit_w && !dirty && !g_start_open && !g_ctx_open && !g_pz_open && !g_hdd_modal) {
+                                client_dirty = true;
+                                client_win = hit_w;
+                            } else {
+                                dirty = true;
+                            }
+                        } else if (prev_top_click != hit_w) {
+                            dirty = true;
+                        }
                     }
-                    dirty = true;
                     goto frame_keys;
                 }
 
@@ -3491,7 +3931,14 @@ bool gui_run(void) {
                     int cx, cy, cw, ch;
                     win_client_rect(w, &cx, &cy, &cw, &ch);
                     if (ms.x >= cx && ms.x < cx + cw && ms.y >= cy && ms.y < cy + ch) {
-                        if (handle_app_mouse(w, &ms, &next_cursor)) dirty = true;
+                        if (handle_app_mouse(w, &ms, &next_cursor)) {
+                            if (!dirty && !g_start_open && !g_ctx_open && !g_pz_open && !g_hdd_modal) {
+                                client_dirty = true;
+                                client_win = tw;
+                            } else {
+                                dirty = true;
+                            }
+                        }
                     }
                 }
             }
@@ -3554,15 +4001,18 @@ frame_keys:
             }
 
             int tw = top_win_index();
+            if (k == KEY_CTRL_Q && tw >= 0) {
+                close_win(tw);
+                dirty = true;
+                continue;
+            }
+            int z_before = g_zcount;
+            bool handled_focus = false;
             if (tw >= 0 && g_wins[tw].app == WIN_CALC && aex_key("CALC.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_BROWSER && aex_sub_key("CHROME.AEX", WIN_BROWSER, k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_NET_OTA && g_ota_editing) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_BROWSER && aex_sub_key("CHROME.AEX", WIN_BROWSER, k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_NET_OTA && g_ota_editing) {
                 if (k == '\n') {
                     g_ota_editing = false;
                     updater_set_url(g_ota_edit);
@@ -3574,10 +4024,8 @@ frame_keys:
                     g_ota_edit[g_ota_edit_len++] = (char)k;
                     g_ota_edit[g_ota_edit_len] = '\0';
                 }
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_FILES && g_f32_renaming) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_FILES && g_f32_renaming) {
                 int rlen = (int)k_strlen(g_f32_ren_buf);
                 if (k == 27) {
                     g_f32_renaming = false;
@@ -3602,10 +4050,8 @@ frame_keys:
                     g_f32_ren_buf[rlen] = (char)k;
                     g_f32_ren_buf[rlen + 1] = '\0';
                 }
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_NOTEPAD && notepad_ensure_buf()) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_NOTEPAD && notepad_ensure_buf()) {
                 if (g_note_name_ed) {
                     int nlen = (int)k_strlen(g_note_name);
                     if (k == '\n' || k == 27) {
@@ -3617,76 +4063,79 @@ frame_keys:
                         g_note_name[nlen] = (char)k;
                         g_note_name[nlen + 1] = '\0';
                     }
-                    dirty = true; continue;
-                }
-                if (k == KEY_UP) {
+                    handled_focus = true;
+                } else if (k == KEY_UP) {
                     if (g_note_scroll > 0) g_note_scroll--;
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k == KEY_DOWN) {
                     g_note_scroll++;
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k == KEY_PGUP) {
                     g_note_scroll = g_note_scroll > 5 ? (g_note_scroll - 5) : 0;
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k == KEY_PGDN) {
                     g_note_scroll += 5;
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k == '\b') {
                     if (g_note_len > 0) g_note_buf[--g_note_len] = '\0';
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k == '\n' && g_note_len < NOTE_BUF_MAX - 2) {
                     g_note_buf[g_note_len++] = '\n'; g_note_buf[g_note_len] = '\0';
-                    dirty = true; continue;
+                    handled_focus = true;
                 } else if (k_isprint((char)k) && g_note_len < NOTE_BUF_MAX - 2) {
                     g_note_buf[g_note_len++] = (char)k; g_note_buf[g_note_len] = '\0';
-                    dirty = true; continue;
+                    handled_focus = true;
                 }
+            } else if (tw >= 0 && g_wins[tw].app == WIN_MINICRAFT && aex_key("MINICRAF.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && (g_wins[tw].app == WIN_TETRIS || g_wins[tw].app == WIN_FLAPPY ||
+                                   g_wins[tw].app == WIN_PIANO || g_wins[tw].app == WIN_CONVERTER) &&
+                       aex_sub_key("EXTRA.AEX", g_wins[tw].app, k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app >= WIN_SNAKE && g_wins[tw].app <= WIN_BENCH &&
+                       aex_sub_key("MORE.AEX", g_wins[tw].app, k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_VIDA && aex_key("VIDA.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_PORT2 && aex_key("PORT2.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_WINRAR && aex_key("WINRAR.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_MPGAME && aex_key("MPGAME.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_TOOLS && aex_key("TOOLS.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_ARCADE && aex_key("ARCADE.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_STORE && aex_key("STORE.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_DOOM && aex_key("DOOM.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_CENTENA && aex_key("APPS100.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_CS && aex_key("CS.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_EXEPORTR && aex_key("EXEPORTR.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_FOTOS && aex_key("FOTOS.AEX", k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_DEVMGR && devmgr_handle_key(k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && g_wins[tw].app == WIN_WIFI && wifi_gui_handle_key(k)) {
+                handled_focus = true;
+            } else if (tw >= 0 && app_uses_xpapps(g_wins[tw].app) &&
+                       aex_sub_key("XPAPPS.AEX", g_wins[tw].app, k)) {
+                handled_focus = true;
             }
-            if (tw >= 0 && g_wins[tw].app == WIN_MINICRAFT && aex_key("MINICRAF.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && (g_wins[tw].app == WIN_TETRIS || g_wins[tw].app == WIN_FLAPPY ||
-                            g_wins[tw].app == WIN_PIANO || g_wins[tw].app == WIN_CONVERTER) &&
-                aex_sub_key("EXTRA.AEX", g_wins[tw].app, k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app >= WIN_SNAKE && g_wins[tw].app <= WIN_BENCH &&
-                aex_sub_key("MORE.AEX", g_wins[tw].app, k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_VIDA && aex_key("VIDA.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_PORT2 && aex_key("PORT2.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_WINRAR && aex_key("WINRAR.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_MPGAME && aex_key("MPGAME.AEX", k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_DEVMGR && devmgr_handle_key(k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app == WIN_WIFI && wifi_gui_handle_key(k)) {
-                dirty = true;
-                continue;
-            }
-            if (tw >= 0 && g_wins[tw].app != WIN_FILES && g_wins[tw].app != WIN_NOTEPAD &&
-                g_wins[tw].app != WIN_MONITOR && g_wins[tw].app != WIN_NET_OTA &&
-                g_wins[tw].app != WIN_PAINT && g_wins[tw].app != WIN_MINES && g_wins[tw].app != WIN_VELHA &&
-                g_wins[tw].app != WIN_MPGAME &&
-                aex_sub_key("XPAPPS.AEX", g_wins[tw].app, k)) {
-                dirty = true;
+
+            if (handled_focus) {
+                if (!dirty && !g_start_open && !g_ctx_open && !g_pz_open && !g_hdd_modal &&
+                    g_zcount == z_before && tw == top_win_index() && g_wins[tw].open) {
+                    client_dirty = true;
+                    client_win = tw;
+                } else {
+                    dirty = true;
+                }
                 continue;
             }
             if (k == '\n' && g_sel_icon >= 0 && g_sel_icon < desk_total_items()) {
@@ -3708,9 +4157,24 @@ frame_keys:
         if (dirty) {
             render_desktop(ms.x, ms.y, next_cursor);
             dirty = false;
+            client_dirty = false;
             prev_mx = ms.x;
             prev_my = ms.y;
             cur_cursor = next_cursor;
+        } else if (client_dirty) {
+            if (!g_start_open && !g_ctx_open && !g_pz_open && !g_hdd_modal &&
+                client_win == top_win_index() && render_focused_client(client_win, ms.x, ms.y, next_cursor)) {
+                client_dirty = false;
+                prev_mx = ms.x;
+                prev_my = ms.y;
+                cur_cursor = next_cursor;
+            } else {
+                render_desktop(ms.x, ms.y, next_cursor);
+                client_dirty = false;
+                prev_mx = ms.x;
+                prev_my = ms.y;
+                cur_cursor = next_cursor;
+            }
         } else if (mouse_moved || next_cursor != cur_cursor) {
             gfx_update_cursor_only(prev_mx, prev_my, ms.x, ms.y, next_cursor);
             prev_mx = ms.x;
@@ -3718,7 +4182,7 @@ frame_keys:
             cur_cursor = next_cursor;
         } else {
             if (sched_need_resched()) sched_yield();
-            power_idle_hlt();
+            if (!kbd_has_key()) power_idle_hlt();
         }
     }
 

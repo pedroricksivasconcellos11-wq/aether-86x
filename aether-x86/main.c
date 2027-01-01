@@ -16,6 +16,7 @@
 #include "sched.h"
 #include "pci.h"
 #include "net.h"
+#include "usb_net.h"
 #include "ramfs.h"
 #include "disk.h"
 #include "fat32.h"
@@ -26,6 +27,8 @@
 #include "touch.h"
 #include "c700_drv.h"
 #include "aex_loader.h"
+#include "dyn_sym.h"
+#include "syscall.h"
 #include "gui.h"
 #include "shell.h"
 
@@ -55,10 +58,13 @@ void kmain(void) {
 
     /* 3. Real CPUID + E820 Memory Map (needed before paging/heap/backbuffer) */
     cpu_detect();
+    cpu_enable_fpu();
 
     /* 3b. Stage-1 Core: 4KB Paging, Kernel Heap & Multitasking Scheduler */
     bool pg_ok = paging_init();
     bool hp_ok = kheap_init(cpu_get_info()->ram_usable_kb);
+    syscall_init();
+    dyn_sym_init();
     aex_loader_init();
     sched_init();
     if (hp_ok) {
@@ -130,6 +136,9 @@ void kmain(void) {
     ramfs_init();
     disk_init();
     bool fat_ok = fat32_init();
+    if (fat_ok && usb_wifi_get_info()->present && !usb_wifi_get_info()->fw_ready) {
+        (void)usb_wifi_bringup_and_scan();
+    }
     updater_init();
     vga_puts("[OK] RAMFS (heap) + Atualizador OTA prontos\n");
     if (disk_count() > 0) {
@@ -171,8 +180,8 @@ void kmain(void) {
     net_init();
     const net_config_t *nc = net_get_config();
     if (nc->nic_present) {
-        for (int w = 0; w < 8 && !net_link_up(); w++) {
-            timer_sleep_ms(40);
+        for (int w = 0; w < 25 && !net_link_up(); w++) {
+            timer_sleep_ms(100);
         }
         if (!net_link_up()) {
             net_try_usb_tether(false);
@@ -198,6 +207,7 @@ void kmain(void) {
 
     /* 8. Compaq Presario C700 Complete Notebook Drivers Suite */
     c700_init();
+    kbd_refresh_typematic();
     const c700_hw_t *chw = c700_get_hw();
     vga_puts("[DRV] Presario C700: ");
     vga_print_dec((uint32_t)chw->active_drivers);

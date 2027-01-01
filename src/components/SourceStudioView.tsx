@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { FileCategory, SearchMatch, SourceFileMeta } from '../types';
 import { formatBytes } from '../utils/aether';
+import { DownloadHelperBanner, type ActiveDownloadTarget } from './DownloadHelperBanner';
 
 interface SourceStudioViewProps {
   files: SourceFileMeta[];
@@ -43,6 +44,7 @@ export function SourceStudioView({
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [dlTarget, setDlTarget] = useState<ActiveDownloadTarget | null>(null);
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState('');
@@ -302,13 +304,26 @@ export function SourceStudioView({
           )}
         </div>
 
-        <div className="p-3 border-t border-[#1e2633]">
+        <div className="p-3 border-t border-[#1e2633] space-y-2">
+          <DownloadHelperBanner
+            compact
+            target={dlTarget}
+            onDismiss={() => setDlTarget(null)}
+          />
           <a
             href="/api/source/download"
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg bg-[#1a2230] border border-[#2a3446] text-[#e6edf3] hover:bg-[#232d3f] transition-colors"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              setDlTarget({
+                url: '/api/source/download',
+                fileName: 'aether-x86-source.zip',
+              })
+            }
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg bg-[#1a2230] border border-[#2a3446] text-[#e6edf3] hover:bg-[#232d3f] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Baixar tudo (.zip · {files.length} arq.)
+            {`Baixar tudo (.zip · ${files.length} arq.)`}
           </a>
         </div>
       </aside>

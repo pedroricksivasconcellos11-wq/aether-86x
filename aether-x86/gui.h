@@ -89,9 +89,17 @@ typedef enum {
     WIN_DEVMGR,        /* Gerenciador de Dispositivos (Presario C700) */
     WIN_WIFI,          /* Central Wi-Fi & Sem Fio (Presario C700) */
     WIN_VIDA,          /* Jogo da Vida - Conway (Win32 C .AEX) */
-    WIN_PORT2,         /* Ports GitHub (8 Jogos MIT/Unlicense .AEX) */
+    WIN_PORT2,         /* Ports GitHub (15 Jogos MIT/Unlicense .AEX) */
     WIN_WINRAR,        /* AetherRAR (WinRAR-Style Archiver .AEX) */
-    WIN_MPGAME,        /* Jogos Online Multiplayer (GitHub C Ports .AEX) */
+    WIN_MPGAME,        /* Jogos Online P2P (8 GitHub C Ports .AEX) */
+    WIN_TOOLS,         /* Ferramentas GitHub (15/15 Tools .AEX) */
+    WIN_ARCADE,        /* Emulador SNES-Lite + atalho DOOM Real (.AEX) */
+    WIN_STORE,         /* Central de Downloads / Loja Aether (.AEX) */
+    WIN_DOOM,          /* DOOM Real (id Software / PureDOOM + DOOM1.WAD) */
+    WIN_CENTENA,       /* 100 Apps+ Suite (APPS100.AEX) */
+    WIN_CS,            /* CS 1.6 Clone - Demo IA (CS.AEX, nao e Valve GoldSrc) */
+    WIN_EXEPORTR,      /* AetherEXE Portador & Analisador .EXE (EXEPORTR.AEX) */
+    WIN_FOTOS,         /* Visualizador de Fotos & Camera UVC (FOTOS.AEX) */
 } win_app_t;
 
 typedef struct {

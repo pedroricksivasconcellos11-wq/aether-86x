@@ -40,6 +40,7 @@ extern void irq0(void);  extern void irq1(void);  extern void irq2(void);  exter
 extern void irq4(void);  extern void irq5(void);  extern void irq6(void);  extern void irq7(void);
 extern void irq8(void);  extern void irq9(void);  extern void irq10(void); extern void irq11(void);
 extern void irq12(void); extern void irq13(void); extern void irq14(void); extern void irq15(void);
+extern void isr128(void);
 
 static const char *g_exc_names[32] = {
     "Divisao por zero", "Debug", "NMI", "Breakpoint",
@@ -190,6 +191,9 @@ void idt_init(void) {
     for (int i = 0; i < 16; i++) {
         idt_set_gate((uint8_t)(32 + i), (uint32_t)irqs[i], 0x08, 0x8E);
     }
+
+    /* Phase 8: int 0x80 hardware syscall gate */
+    idt_set_gate(0x80, (uint32_t)isr128, 0x08, 0x8E);
 
     g_idtp.limit = (uint16_t)(sizeof(g_idt) - 1);
     g_idtp.base  = (uint32_t)&g_idt[0];

@@ -16,6 +16,7 @@
 #include "tls.h"
 #include "http_codec.h"
 #include "kheap.h"
+#include "hda.h"
 
 #define ARP_CACHE_SIZE 16
 #define DNS_CACHE_SIZE 16
@@ -97,7 +98,9 @@ static uint32_t          g_dns_result_ttl = 300;
 static volatile bool     g_ntp_got_reply = false;
 static uint32_t          g_ntp_tx_sec    = 0;
 
-/* TCP single-connection state machine */
+#define TCP_DATA_BUF_CAP 2048
+
+/* TCP dual-connection state machine (slot 0: HTTP/TCP/FTP-Ctrl, slot 1: FTP-Data) */
 typedef enum {
     TCP_CLOSED = 0,
     TCP_SYN_SENT,
@@ -105,24 +108,36 @@ typedef enum {
     TCP_FIN_WAIT,
 } tcp_state_t;
 
-static struct {
-    tcp_state_t state;
-    uint32_t    remote_ip;
-    uint16_t    remote_port;
-    uint16_t    local_port;
-    uint32_t    snd_una;
-    uint32_t    snd_nxt;
-    uint32_t    rcv_nxt;
-    uint32_t    syn_tx_ms;
-    uint32_t    rto_ms;
-    bool        peer_fin;
-    bool        peer_rst;
-    uint8_t     rx_buf[TCP_RX_MAX];
-    uint8_t    *rx_target;
-    uint32_t    rx_cap;
-    uint32_t    rx_len;
+typedef struct {
+    tcp_state_t    state;
+    uint32_t       remote_ip;
+    uint16_t       remote_port;
+    uint16_t       local_port;
+    uint32_t       snd_una;
+    uint32_t       snd_nxt;
+    uint32_t       rcv_nxt;
+    uint32_t       syn_tx_ms;
+    uint32_t       rto_ms;
+    bool           peer_fin;
+    bool           peer_rst;
+    uint8_t       *def_rx_buf;
+    uint32_t       def_rx_cap;
+    uint8_t       *rx_target;
+    uint32_t       rx_cap;
+    uint32_t       rx_len;
     tcp_ooo_slot_t ooo[TCP_OOO_SLOTS];
-} g_tcp;
+} tcp_conn_t;
+
+static uint8_t    g_tcp_buf0[TCP_RX_MAX];
+static uint8_t    g_tcp_buf1[TCP_DATA_BUF_CAP];
+static tcp_conn_t g_tcp_slots[2];
+#define g_tcp (g_tcp_slots[0])
+
+static uint8_t *tcp_slot_def_buf(int idx, uint32_t *out_cap) {
+    if (idx == 0) { *out_cap = TCP_RX_MAX; return g_tcp_buf0; }
+    *out_cap = TCP_DATA_BUF_CAP;
+    return g_tcp_buf1;
+}
 
 static uint8_t g_tx_frame[1536];
 static const uint8_t BROADCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -132,6 +147,23 @@ static char g_last_tcp_err[96] = "OK";
 const char *net_get_last_tcp_err(void) {
     return g_last_tcp_err;
 }
+
+/* Bare-metal UDP P2P ring buffer (direct LAN Aether <-> Aether) */
+#define UDP_P2P_SLOTS   6
+#define UDP_P2P_MAX_PAY 512
+
+typedef struct {
+    bool     valid;
+    uint32_t src_ip;
+    uint16_t src_port;
+    uint16_t len;
+    uint8_t  data[UDP_P2P_MAX_PAY];
+} udp_p2p_slot_t;
+
+static uint16_t       g_udp_bound_port = 0;
+static udp_p2p_slot_t g_udp_rx_q[UDP_P2P_SLOTS];
+static uint8_t        g_udp_rx_head = 0;
+static uint8_t        g_udp_rx_tail = 0;
 
 /* -------------------------------------------------------------------------- */
 /* Hardware NIC Wrapper                                                       */
@@ -167,6 +199,8 @@ void net_stop_dma(void) {
     g_nic_type = NIC_NONE;
 }
 
+static void on_eth_rx(const uint8_t *frame, uint16_t len);
+
 bool net_register_wifi_radio(const wifi_radio_ops_t *ops) {
     if (!ops || !ops->send_eth || !ops->link_up || !ops->get_mac) return false;
     g_wifi_ops = ops;
@@ -175,6 +209,10 @@ bool net_register_wifi_radio(const wifi_radio_ops_t *ops) {
     k_strncpy(g_cfg.nic_name, ops->name ? ops->name : "Wi-Fi 802.11", sizeof(g_cfg.nic_name));
     ops->get_mac(g_cfg.mac);
     return true;
+}
+
+void net_wifi_rx_eth(const uint8_t *frame, uint16_t len) {
+    if (frame && len >= 14U) on_eth_rx(frame, len);
 }
 
 const net_config_t *net_get_config(void) {
@@ -536,24 +574,35 @@ static void handle_udp(const ipv4_hdr_t *ip, const uint8_t *buf, uint16_t len) {
         const ntp_pkt_t *n = (const ntp_pkt_t *)pay;
         g_ntp_tx_sec = ntohl(n->tx_ts_sec);
         g_ntp_got_reply = true;
+    } else if (g_udp_bound_port != 0 && dport == g_udp_bound_port && plen <= UDP_P2P_MAX_PAY) {
+        uint8_t next = (uint8_t)((g_udp_rx_head + 1U) % UDP_P2P_SLOTS);
+        if (next != g_udp_rx_tail) {
+            udp_p2p_slot_t *sl = &g_udp_rx_q[g_udp_rx_head];
+            sl->valid    = true;
+            sl->src_ip   = ip->src_ip;
+            sl->src_port = sport;
+            sl->len      = plen;
+            memcpy(sl->data, pay, plen);
+            g_udp_rx_head = next;
+        }
     }
 }
 
-static bool tcp_send_seg_seq(uint32_t seq_num, uint8_t flags, const void *payload, uint16_t plen, bool advance_nxt) {
+static bool tcp_send_seg_seq_c(tcp_conn_t *c, uint32_t seq_num, uint8_t flags, const void *payload, uint16_t plen, bool advance_nxt) {
     uint8_t seg[1460];
     bool is_syn = ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN && plen == 0);
     uint16_t hlen = is_syn ? 24U : (uint16_t)sizeof(tcp_hdr_t);
     if (hlen + plen > sizeof(seg)) return false;
     tcp_hdr_t *t = (tcp_hdr_t *)seg;
     memset(t, 0, hlen);
-    t->src_port = htons(g_tcp.local_port);
-    t->dst_port = htons(g_tcp.remote_port);
+    t->src_port = htons(c->local_port);
+    t->dst_port = htons(c->remote_port);
     t->seq      = htonl(seq_num);
-    t->ack      = htonl(g_tcp.rcv_nxt);
+    t->ack      = htonl(c->rcv_nxt);
     t->data_off = is_syn ? 0x60 : 0x50; /* 24 bytes w/ MSS on SYN, else 20 */
     t->flags    = flags;
-    uint32_t cap = g_tcp.rx_target ? g_tcp.rx_cap : TCP_RX_MAX;
-    uint32_t avail = (cap > g_tcp.rx_len + 1U) ? (cap - 1U - g_tcp.rx_len) : 0U;
+    uint32_t cap = c->rx_target ? c->rx_cap : c->def_rx_cap;
+    uint32_t avail = (cap > c->rx_len + 1U) ? (cap - 1U - c->rx_len) : 0U;
     uint16_t win = (avail > 4096U) ? 4096U : (uint16_t)avail;
     t->window   = htons(win);
     if (is_syn) {
@@ -563,57 +612,58 @@ static bool tcp_send_seg_seq(uint32_t seq_num, uint8_t flags, const void *payloa
         seg[23] = (uint8_t)(1360 & 0xFF);
     }
     if (plen > 0) memcpy(seg + hlen, payload, plen);
-    t->checksum = htons(tcp_checksum(g_cfg.ip, g_tcp.remote_ip, seg, hlen + plen));
-    bool sent = ipv4_send(g_tcp.remote_ip, IP_PROTO_TCP, seg, (uint16_t)(hlen + plen), false);
+    t->checksum = htons(tcp_checksum(g_cfg.ip, c->remote_ip, seg, hlen + plen));
+    bool sent = ipv4_send(c->remote_ip, IP_PROTO_TCP, seg, (uint16_t)(hlen + plen), false);
     if (sent && advance_nxt) {
         uint32_t seq_end = seq_num + plen;
         if (flags & TCP_FLAG_SYN) seq_end++;
         if (flags & TCP_FLAG_FIN) seq_end++;
-        if (SEQ_GT(seq_end, g_tcp.snd_nxt)) {
-            g_tcp.snd_nxt = seq_end;
+        if (SEQ_GT(seq_end, c->snd_nxt)) {
+            c->snd_nxt = seq_end;
         }
     }
     return sent;
 }
 
-static bool tcp_send_seg(uint8_t flags, const void *payload, uint16_t plen) {
-    return tcp_send_seg_seq(g_tcp.snd_nxt, flags, payload, plen, true);
+static bool tcp_send_seg_c(tcp_conn_t *c, uint8_t flags, const void *payload, uint16_t plen) {
+    return tcp_send_seg_seq_c(c, c->snd_nxt, flags, payload, plen, true);
 }
 
-static void tcp_deliver_in_order(const uint8_t *pay, uint16_t plen) {
-    uint8_t *dst = g_tcp.rx_target ? g_tcp.rx_target : g_tcp.rx_buf;
-    uint32_t cap = g_tcp.rx_target ? g_tcp.rx_cap : TCP_RX_MAX;
-    uint32_t space = (cap > g_tcp.rx_len + 1U) ? (cap - 1U - g_tcp.rx_len) : 0U;
+static void tcp_deliver_in_order_c(tcp_conn_t *c, const uint8_t *pay, uint16_t plen) {
+    uint8_t *dst = c->rx_target ? c->rx_target : c->def_rx_buf;
+    uint32_t cap = c->rx_target ? c->rx_cap : c->def_rx_cap;
+    if (!dst || cap == 0U) { c->rcv_nxt += plen; return; }
+    uint32_t space = (cap > c->rx_len + 1U) ? (cap - 1U - c->rx_len) : 0U;
     uint32_t take = (plen < space) ? plen : space;
     if (take > 0) {
-        memcpy(dst + g_tcp.rx_len, pay, take);
-        g_tcp.rx_len += take;
-        dst[g_tcp.rx_len] = '\0';
+        memcpy(dst + c->rx_len, pay, take);
+        c->rx_len += take;
+        dst[c->rx_len] = '\0';
     }
-    if (!g_tcp.rx_target && take < plen) {
-        g_tcp.rcv_nxt += take;
+    if (!c->rx_target && take < plen) {
+        c->rcv_nxt += take;
     } else {
-        g_tcp.rcv_nxt += plen;
+        c->rcv_nxt += plen;
     }
 }
 
-static void tcp_drain_ooo(void) {
+static void tcp_drain_ooo_c(tcp_conn_t *c) {
     bool progressed = true;
     while (progressed) {
         progressed = false;
         for (int i = 0; i < TCP_OOO_SLOTS; i++) {
-            if (!g_tcp.ooo[i].valid) continue;
-            uint32_t s = g_tcp.ooo[i].seq;
-            uint16_t l = g_tcp.ooo[i].len;
-            if (SEQ_LEQ(s + l, g_tcp.rcv_nxt)) {
-                g_tcp.ooo[i].valid = false;
+            if (!c->ooo[i].valid) continue;
+            uint32_t s = c->ooo[i].seq;
+            uint16_t l = c->ooo[i].len;
+            if (SEQ_LEQ(s + l, c->rcv_nxt)) {
+                c->ooo[i].valid = false;
                 continue;
             }
-            if (SEQ_LEQ(s, g_tcp.rcv_nxt) && SEQ_GT(s + l, g_tcp.rcv_nxt)) {
-                uint32_t skip = g_tcp.rcv_nxt - s;
+            if (SEQ_LEQ(s, c->rcv_nxt) && SEQ_GT(s + l, c->rcv_nxt)) {
+                uint32_t skip = c->rcv_nxt - s;
                 uint16_t rem  = (uint16_t)(l - skip);
-                tcp_deliver_in_order(g_tcp.ooo[i].data + skip, rem);
-                g_tcp.ooo[i].valid = false;
+                tcp_deliver_in_order_c(c, c->ooo[i].data + skip, rem);
+                c->ooo[i].valid = false;
                 progressed = true;
             }
         }
@@ -624,9 +674,20 @@ static void handle_tcp(const ipv4_hdr_t *ip, const uint8_t *buf, uint16_t len) {
     if (len < sizeof(tcp_hdr_t)) return;
     g_tcp_rx_total++;
     const tcp_hdr_t *t = (const tcp_hdr_t *)buf;
-    if (g_tcp.state == TCP_CLOSED) return;
-    if (ip->src_ip != g_tcp.remote_ip) return;
-    if (ntohs(t->src_port) != g_tcp.remote_port || ntohs(t->dst_port) != g_tcp.local_port) return;
+    uint16_t sport = ntohs(t->src_port);
+    uint16_t dport = ntohs(t->dst_port);
+
+    tcp_conn_t *c = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (g_tcp_slots[i].state != TCP_CLOSED &&
+            ip->src_ip == g_tcp_slots[i].remote_ip &&
+            sport == g_tcp_slots[i].remote_port &&
+            dport == g_tcp_slots[i].local_port) {
+            c = &g_tcp_slots[i];
+            break;
+        }
+    }
+    if (!c) return;
 
     uint16_t hlen = (uint16_t)((t->data_off >> 4) * 4);
     if (hlen < 20 || hlen > len) return;
@@ -636,74 +697,74 @@ static void handle_tcp(const ipv4_hdr_t *ip, const uint8_t *buf, uint16_t len) {
     uint32_t ack = ntohl(t->ack);
 
     if (t->flags & TCP_FLAG_RST) {
-        g_tcp.peer_rst = true;
-        g_tcp.state = TCP_CLOSED;
+        c->peer_rst = true;
+        c->state = TCP_CLOSED;
         return;
     }
 
-    if (g_tcp.state == TCP_SYN_SENT) {
+    if (c->state == TCP_SYN_SENT) {
         if ((t->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
-            if (SEQ_GT(ack, g_tcp.snd_una) && SEQ_LEQ(ack, g_tcp.snd_nxt)) {
-                g_tcp.snd_una = ack;
+            if (SEQ_GT(ack, c->snd_una) && SEQ_LEQ(ack, c->snd_nxt)) {
+                c->snd_una = ack;
             }
-            uint32_t rtt = timer_get_ms() - g_tcp.syn_tx_ms;
+            uint32_t rtt = timer_get_ms() - c->syn_tx_ms;
             if (rtt < 50U) rtt = 50U;
             if (rtt > 1000U) rtt = 1000U;
-            g_tcp.rto_ms = (rtt * 3U < 350U) ? 350U : (rtt * 3U > 2000U ? 2000U : rtt * 3U);
-            g_tcp.rcv_nxt = seq + 1U;
-            g_tcp.state = TCP_ESTABLISHED;
-            tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
+            c->rto_ms = (rtt * 3U < 350U) ? 350U : (rtt * 3U > 2000U ? 2000U : rtt * 3U);
+            c->rcv_nxt = seq + 1U;
+            c->state = TCP_ESTABLISHED;
+            tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
         }
         return;
     }
 
     if (t->flags & TCP_FLAG_ACK) {
-        if (SEQ_GT(ack, g_tcp.snd_una) && SEQ_LEQ(ack, g_tcp.snd_nxt)) {
-            g_tcp.snd_una = ack;
+        if (SEQ_GT(ack, c->snd_una) && SEQ_LEQ(ack, c->snd_nxt)) {
+            c->snd_una = ack;
         }
     }
 
-    if (g_tcp.state == TCP_ESTABLISHED || g_tcp.state == TCP_FIN_WAIT) {
+    if (c->state == TCP_ESTABLISHED || c->state == TCP_FIN_WAIT) {
         if (plen > 0) {
-            if (seq == g_tcp.rcv_nxt) {
-                tcp_deliver_in_order(pay, plen);
-                tcp_drain_ooo();
-                tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
-            } else if (SEQ_LT(seq, g_tcp.rcv_nxt) && SEQ_GT(seq + plen, g_tcp.rcv_nxt)) {
-                uint32_t skip = g_tcp.rcv_nxt - seq;
-                tcp_deliver_in_order(pay + skip, (uint16_t)(plen - skip));
-                tcp_drain_ooo();
-                tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
-            } else if (SEQ_GT(seq, g_tcp.rcv_nxt) && (seq - g_tcp.rcv_nxt) <= 16384U && plen <= 1460U) {
+            if (seq == c->rcv_nxt) {
+                tcp_deliver_in_order_c(c, pay, plen);
+                tcp_drain_ooo_c(c);
+                tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
+            } else if (SEQ_LT(seq, c->rcv_nxt) && SEQ_GT(seq + plen, c->rcv_nxt)) {
+                uint32_t skip = c->rcv_nxt - seq;
+                tcp_deliver_in_order_c(c, pay + skip, (uint16_t)(plen - skip));
+                tcp_drain_ooo_c(c);
+                tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
+            } else if (SEQ_GT(seq, c->rcv_nxt) && (seq - c->rcv_nxt) <= 16384U && plen <= 1460U) {
                 g_tcp_ooo_rx++;
                 bool stored = false;
                 for (int i = 0; i < TCP_OOO_SLOTS; i++) {
-                    if (g_tcp.ooo[i].valid && g_tcp.ooo[i].seq == seq) { stored = true; break; }
+                    if (c->ooo[i].valid && c->ooo[i].seq == seq) { stored = true; break; }
                 }
                 if (!stored) {
                     for (int i = 0; i < TCP_OOO_SLOTS; i++) {
-                        if (!g_tcp.ooo[i].valid) {
-                            g_tcp.ooo[i].valid = true;
-                            g_tcp.ooo[i].seq = seq;
-                            g_tcp.ooo[i].len = plen;
-                            memcpy(g_tcp.ooo[i].data, pay, plen);
+                        if (!c->ooo[i].valid) {
+                            c->ooo[i].valid = true;
+                            c->ooo[i].seq = seq;
+                            c->ooo[i].len = plen;
+                            memcpy(c->ooo[i].data, pay, plen);
                             break;
                         }
                     }
                 }
                 /* Immediate Dup-ACK signals server Fast Retransmit */
-                tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
+                tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
             } else {
                 /* Duplicate packet (our previous ACK was lost) */
-                tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
+                tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
             }
         }
         if (t->flags & TCP_FLAG_FIN) {
-            if (seq + plen == g_tcp.rcv_nxt || SEQ_LEQ(seq + plen, g_tcp.rcv_nxt)) {
-                if (seq + plen == g_tcp.rcv_nxt) g_tcp.rcv_nxt++;
-                g_tcp.peer_fin = true;
-                tcp_send_seg(TCP_FLAG_ACK, NULL, 0);
-                g_tcp.state = TCP_CLOSED;
+            if (seq + plen == c->rcv_nxt || SEQ_LEQ(seq + plen, c->rcv_nxt)) {
+                if (seq + plen == c->rcv_nxt) c->rcv_nxt++;
+                c->peer_fin = true;
+                tcp_send_seg_c(c, TCP_FLAG_ACK, NULL, 0);
+                c->state = TCP_CLOSED;
             }
         }
     }
@@ -755,8 +816,24 @@ static void activate_usb_nic(void) {
 }
 
 void net_background_tick(void) {
-    if (g_nic_type == NIC_RTL8139 && rtl8139_link_up()) return;
-    if (g_nic_type == NIC_RTL8169 && rtl8169_link_up()) return;
+    static uint32_t last_auto_dhcp_ms = 0;
+    if (g_nic_type == NIC_RTL8139 && rtl8139_link_up()) {
+        if (g_cfg.ip == 0 && (timer_get_ms() - last_auto_dhcp_ms) > 6000U) {
+            last_auto_dhcp_ms = timer_get_ms();
+            net_dhcp_discover(false);
+        }
+        return;
+    }
+    if (g_nic_type == NIC_RTL8169 && rtl8169_link_up()) {
+        if (g_cfg.ip == 0 && (timer_get_ms() - last_auto_dhcp_ms) > 6000U) {
+            last_auto_dhcp_ms = timer_get_ms();
+            net_dhcp_discover(false);
+        }
+        return;
+    }
+    if (g_nic_type == NIC_WIFI && g_wifi_ops && g_wifi_ops->link_up && g_wifi_ops->link_up()) {
+        return;
+    }
 
     if (g_nic_type == NIC_USB_NET) {
         usbnet_background_tick(on_eth_rx);
@@ -823,7 +900,7 @@ bool net_try_usb_tether(bool verbose) {
 void net_init(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
     memset(g_arp, 0, sizeof(g_arp));
-    memset(&g_tcp, 0, sizeof(g_tcp));
+    memset(g_tcp_slots, 0, sizeof(g_tcp_slots));
     g_nic_type = NIC_NONE;
 
     if (rtl8139_init(on_eth_rx)) {
@@ -884,13 +961,16 @@ bool net_dhcp_discover(bool verbose) {
     p.options[k++] = 55; p.options[k++] = 4; p.options[k++] = 1; p.options[k++] = 3; p.options[k++] = 6; p.options[k++] = 51;
     p.options[k++] = 0xFF;
 
-    for (int attempt = 0; attempt < 2 && !g_dhcp_got_offer; attempt++) {
+    for (int attempt = 0; attempt < 3 && !g_dhcp_got_offer; attempt++) {
+        p.flags = (attempt == 1) ? htons(0x0000) : htons(0x8000);
         udp_send(0xFFFFFFFFU, 68, 67, &p, (uint16_t)(240 + k), true);
         uint32_t start = timer_get_ms();
-        while ((timer_get_ms() - start) < 1100U) {
+        while ((timer_get_ms() - start) < 1500U) {
             mouse_poll();
+            usb_hid_poll();
             kbd_poll_fallback();
             net_poll();
+            hda_tick(timer_get_ms());
             if (g_dhcp_got_offer) break;
             if (kbd_check_ctrl_c()) return false;
             cpu_pause();
@@ -911,7 +991,6 @@ bool net_dhcp_discover(bool verbose) {
     memset(&p, 0, sizeof(p));
     p.op = 1; p.htype = 1; p.hlen = 6;
     p.xid = htonl(g_dhcp_xid);
-    p.flags = htons(0x8000);
     memcpy(p.chaddr, g_cfg.mac, 6);
     p.magic = htonl(DHCP_MAGIC);
     k = 0;
@@ -921,13 +1000,16 @@ bool net_dhcp_discover(bool verbose) {
     p.options[k++] = 55; p.options[k++] = 4; p.options[k++] = 1; p.options[k++] = 3; p.options[k++] = 6; p.options[k++] = 51;
     p.options[k++] = 0xFF;
 
-    for (int attempt = 0; attempt < 2 && !g_dhcp_got_ack && !g_dhcp_got_nak; attempt++) {
+    for (int attempt = 0; attempt < 3 && !g_dhcp_got_ack && !g_dhcp_got_nak; attempt++) {
+        p.flags = (attempt == 1) ? htons(0x0000) : htons(0x8000);
         udp_send(0xFFFFFFFFU, 68, 67, &p, (uint16_t)(240 + k), true);
         uint32_t start = timer_get_ms();
-        while ((timer_get_ms() - start) < 1100U) {
+        while ((timer_get_ms() - start) < 1500U) {
             mouse_poll();
+            usb_hid_poll();
             kbd_poll_fallback();
             net_poll();
+            hda_tick(timer_get_ms());
             if (g_dhcp_got_ack || g_dhcp_got_nak) break;
             if (kbd_check_ctrl_c()) return false;
             cpu_pause();
@@ -1147,19 +1229,22 @@ done:
 /* -------------------------------------------------------------------------- */
 /* TCP Client Helpers                                                         */
 /* -------------------------------------------------------------------------- */
-static bool tcp_connect_buf(uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, uint32_t ext_cap) {
-    memset(&g_tcp, 0, sizeof(g_tcp));
-    g_tcp.rx_target   = ext_buf;
-    g_tcp.rx_cap      = ext_buf ? ext_cap : TCP_RX_MAX;
-    g_tcp.remote_ip   = dst_ip;
-    g_tcp.remote_port = port;
-    g_tcp.local_port  = g_ephemeral_port++;
+static bool tcp_connect_slot(int slot, uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, uint32_t ext_cap) {
+    if (slot < 0 || slot > 1) return false;
+    tcp_conn_t *c = &g_tcp_slots[slot];
+    memset(c, 0, sizeof(*c));
+    c->def_rx_buf  = tcp_slot_def_buf(slot, &c->def_rx_cap);
+    c->rx_target   = ext_buf;
+    c->rx_cap      = ext_buf ? ext_cap : c->def_rx_cap;
+    c->remote_ip   = dst_ip;
+    c->remote_port = port;
+    c->local_port  = g_ephemeral_port++;
     if (g_ephemeral_port > 60000) g_ephemeral_port = 49152;
-    uint32_t isn      = 0x10000000U + (timer_get_ticks() * 12345U);
-    g_tcp.snd_una     = isn;
-    g_tcp.snd_nxt     = isn;
-    g_tcp.rto_ms      = 650U;
-    g_tcp.state       = TCP_SYN_SENT;
+    uint32_t isn   = 0x10000000U + ((timer_get_ticks() + (uint32_t)slot * 777U) * 12345U);
+    c->snd_una     = isn;
+    c->snd_nxt     = isn;
+    c->rto_ms      = 650U;
+    c->state       = TCP_SYN_SENT;
 
     char ipb[20], rxb[12], pb[8];
     k_format_ip(dst_ip, ipb);
@@ -1175,19 +1260,19 @@ static bool tcp_connect_buf(uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, ui
         uint32_t elapsed = timer_get_ms() - t0;
         if (syn_sent < 3 && elapsed >= next_syn) {
             if (syn_sent > 0) g_tcp_retrans_tx++;
-            g_tcp.syn_tx_ms = timer_get_ms();
-            if (tcp_send_seg_seq(isn, TCP_FLAG_SYN, NULL, 0, true)) {
+            c->syn_tx_ms = timer_get_ms();
+            if (tcp_send_seg_seq_c(c, isn, TCP_FLAG_SYN, NULL, 0, true)) {
                 any_tx = true;
             }
             syn_sent++;
             next_syn = (syn_sent == 1) ? 1500U : 3300U;
         }
         net_poll();
-        if (g_tcp.state == TCP_ESTABLISHED) {
+        if (c->state == TCP_ESTABLISHED) {
             k_strcpy(g_last_tcp_err, "OK");
             return true;
         }
-        if (g_tcp.peer_rst) {
+        if (c->peer_rst) {
             k_strcpy(g_last_tcp_err, "TCP RST de ");
             k_strcat(g_last_tcp_err, ipb);
             k_strcat(g_last_tcp_err, ":");
@@ -1196,13 +1281,13 @@ static bool tcp_connect_buf(uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, ui
         }
         if (kbd_check_ctrl_c()) {
             k_strcpy(g_last_tcp_err, "Cancelado pelo usuario.");
-            g_tcp.state = TCP_CLOSED;
+            c->state = TCP_CLOSED;
             return false;
         }
         cpu_pause();
     }
 
-    g_tcp.state = TCP_CLOSED;
+    c->state = TCP_CLOSED;
     if (!any_tx) {
         uint8_t dummy_mac[6];
         uint32_t nh = route_next_hop(dst_ip);
@@ -1224,28 +1309,38 @@ static bool tcp_connect_buf(uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, ui
     return false;
 }
 
-static bool tcp_connect(uint32_t dst_ip, uint16_t port) {
-    return tcp_connect_buf(dst_ip, port, NULL, 0);
+static bool tcp_connect_buf(uint32_t dst_ip, uint16_t port, uint8_t *ext_buf, uint32_t ext_cap) {
+    return tcp_connect_slot(0, dst_ip, port, ext_buf, ext_cap);
 }
 
-static void tcp_close(void) {
-    if (g_tcp.state == TCP_ESTABLISHED) {
-        g_tcp.state = TCP_FIN_WAIT;
-        uint32_t fin_seq = g_tcp.snd_nxt;
-        tcp_send_seg_seq(fin_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0, true);
+static bool tcp_connect(uint32_t dst_ip, uint16_t port) {
+    return tcp_connect_slot(0, dst_ip, port, NULL, 0);
+}
+
+static void tcp_close_slot(int slot) {
+    if (slot < 0 || slot > 1) return;
+    tcp_conn_t *c = &g_tcp_slots[slot];
+    if (c->state == TCP_ESTABLISHED) {
+        c->state = TCP_FIN_WAIT;
+        uint32_t fin_seq = c->snd_nxt;
+        tcp_send_seg_seq_c(c, fin_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0, true);
         uint32_t t0 = timer_get_ms();
         bool retried = false;
-        while ((timer_get_ms() - t0) < 950U && g_tcp.state != TCP_CLOSED) {
+        while ((timer_get_ms() - t0) < 950U && c->state != TCP_CLOSED) {
             net_poll();
-            if (!retried && (timer_get_ms() - t0) >= 450U && SEQ_LEQ(g_tcp.snd_una, fin_seq)) {
+            if (!retried && (timer_get_ms() - t0) >= 450U && SEQ_LEQ(c->snd_una, fin_seq)) {
                 g_tcp_retrans_tx++;
-                tcp_send_seg_seq(fin_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0, false);
+                tcp_send_seg_seq_c(c, fin_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0, false);
                 retried = true;
             }
             cpu_pause();
         }
     }
-    g_tcp.state = TCP_CLOSED;
+    c->state = TCP_CLOSED;
+}
+
+static void tcp_close(void) {
+    tcp_close_slot(0);
 }
 
 bool net_tcp_open(uint32_t dst_ip, uint16_t port) {
@@ -1256,31 +1351,33 @@ bool net_tcp_is_open(void) {
     return g_tcp.state == TCP_ESTABLISHED;
 }
 
-bool net_tcp_send(const void *data, uint16_t len) {
-    if (g_tcp.state != TCP_ESTABLISHED || !data) return false;
+static bool tcp_send_slot(int slot, const void *data, uint16_t len) {
+    if (slot < 0 || slot > 1) return false;
+    tcp_conn_t *c = &g_tcp_slots[slot];
+    if (c->state != TCP_ESTABLISHED || !data) return false;
     const uint8_t *p = (const uint8_t *)data;
     uint16_t rem = len;
     while (rem > 0) {
         uint16_t chunk = rem > 1360 ? 1360 : rem;
-        uint32_t seg_seq = g_tcp.snd_nxt;
+        uint32_t seg_seq = c->snd_nxt;
         uint32_t target_ack = seg_seq + chunk;
 
-        if (!tcp_send_seg_seq(seg_seq, TCP_FLAG_PSH | TCP_FLAG_ACK, p, chunk, true)) {
+        if (!tcp_send_seg_seq_c(c, seg_seq, TCP_FLAG_PSH | TCP_FLAG_ACK, p, chunk, true)) {
             k_strcpy(g_last_tcp_err, "TCP TX falhou no driver NIC.");
             return false;
         }
 
-        uint32_t rto = g_tcp.rto_ms ? g_tcp.rto_ms : 600U;
+        uint32_t rto = c->rto_ms ? c->rto_ms : 600U;
         bool acked = false;
         for (int attempt = 0; attempt <= 4; attempt++) {
             uint32_t t0 = timer_get_ms();
             while ((timer_get_ms() - t0) < rto) {
                 net_poll();
-                if (SEQ_GEQ(g_tcp.snd_una, target_ack)) {
+                if (SEQ_GEQ(c->snd_una, target_ack)) {
                     acked = true;
                     break;
                 }
-                if (g_tcp.peer_rst || g_tcp.state == TCP_CLOSED) {
+                if (c->peer_rst || c->state == TCP_CLOSED) {
                     k_strcpy(g_last_tcp_err, "Conexao encerrada durante envio TCP.");
                     return false;
                 }
@@ -1290,11 +1387,11 @@ bool net_tcp_send(const void *data, uint16_t len) {
             if (acked) break;
             if (attempt < 4) {
                 /* Retransmit strictly unacknowledged tail with exponential backoff */
-                uint32_t acked_off = SEQ_GT(g_tcp.snd_una, seg_seq) ? (g_tcp.snd_una - seg_seq) : 0U;
+                uint32_t acked_off = SEQ_GT(c->snd_una, seg_seq) ? (c->snd_una - seg_seq) : 0U;
                 if (acked_off < chunk) {
                     g_tcp_retrans_tx++;
-                    tcp_send_seg_seq(seg_seq + acked_off, TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                     p + acked_off, (uint16_t)(chunk - acked_off), false);
+                    tcp_send_seg_seq_c(c, seg_seq + acked_off, TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                       p + acked_off, (uint16_t)(chunk - acked_off), false);
                 }
                 rto = (rto * 2U > 2200U) ? 2200U : (rto * 2U);
             }
@@ -1309,32 +1406,43 @@ bool net_tcp_send(const void *data, uint16_t len) {
     return true;
 }
 
-int net_tcp_recv(uint8_t *out, uint32_t max_len, uint32_t timeout_ms) {
-    if (!out || max_len == 0) return -1;
+bool net_tcp_send(const void *data, uint16_t len) {
+    return tcp_send_slot(0, data, len);
+}
+
+static int tcp_recv_slot(int slot, uint8_t *out, uint32_t max_len, uint32_t timeout_ms) {
+    if (slot < 0 || slot > 1 || !out || max_len == 0) return -1;
+    tcp_conn_t *c = &g_tcp_slots[slot];
+    uint8_t *buf = c->rx_target ? c->rx_target : c->def_rx_buf;
+    if (!buf) return -1;
     uint32_t t0 = timer_get_ms();
-    while (g_tcp.rx_len == 0) {
+    while (c->rx_len == 0) {
         net_poll();
-        if (g_tcp.rx_len > 0) break;
-        if (g_tcp.peer_rst) return -1;
-        if (g_tcp.peer_fin || g_tcp.state == TCP_CLOSED) return 0;
+        if (c->rx_len > 0) break;
+        if (c->peer_rst) return -1;
+        if (c->peer_fin || c->state == TCP_CLOSED) return 0;
         if ((timer_get_ms() - t0) >= timeout_ms) return -2; /* timeout */
         if (kbd_check_ctrl_c()) return -1;
         cpu_pause();
     }
-    uint32_t take = g_tcp.rx_len < max_len ? g_tcp.rx_len : max_len;
-    memcpy(out, g_tcp.rx_buf, take);
-    if (take < g_tcp.rx_len) {
-        memmove(g_tcp.rx_buf, g_tcp.rx_buf + take, g_tcp.rx_len - take);
-        g_tcp.rx_len -= take;
+    uint32_t take = c->rx_len < max_len ? c->rx_len : max_len;
+    memcpy(out, buf, take);
+    if (take < c->rx_len) {
+        memmove(buf, buf + take, c->rx_len - take);
+        c->rx_len -= take;
     } else {
-        g_tcp.rx_len = 0;
+        c->rx_len = 0;
     }
-    g_tcp.rx_buf[g_tcp.rx_len] = '\0';
+    buf[c->rx_len] = '\0';
     return (int)take;
 }
 
+int net_tcp_recv(uint8_t *out, uint32_t max_len, uint32_t timeout_ms) {
+    return tcp_recv_slot(0, out, max_len, timeout_ms);
+}
+
 void net_tcp_close_conn(void) {
-    tcp_close();
+    tcp_close_slot(0);
 }
 
 bool net_tcp_probe_port(const char *host, uint16_t port, char *out_msg, uint32_t msg_cap) {
@@ -1390,7 +1498,7 @@ void net_tcp_probe(const char *target, uint16_t port, const char *send_line) {
     if (g_tcp.rx_len > 0) {
         uint32_t show = (g_tcp.rx_len > 800) ? 800 : g_tcp.rx_len;
         for (uint32_t i = 0; i < show; i++) {
-            char c = (char)g_tcp.rx_buf[i];
+            char c = (char)g_tcp.def_rx_buf[i];
             if (c == '\r') continue;
             if (c == '\n' || k_isprint(c)) vga_putc(c);
         }
@@ -1647,6 +1755,331 @@ bool net_http_download_follow(const char *url, uint8_t *out_buf, uint32_t max_le
 }
 
 /* -------------------------------------------------------------------------- */
+/* RFC 959 FTP Client (PASV/EPSV + Directory LIST + Binary File RETR)         */
+/* -------------------------------------------------------------------------- */
+static int ftp_read_reply(char *line_buf, uint32_t line_cap, uint32_t timeout_ms) {
+    char acc[512];
+    uint32_t acc_len = 0;
+    uint32_t t0 = timer_get_ms();
+    int code = 0;
+    char prefix[5] = { 0, 0, 0, 0, 0 };
+
+    if (line_buf && line_cap > 0) line_buf[0] = '\0';
+
+    while ((timer_get_ms() - t0) < timeout_ms) {
+        uint8_t ch[64];
+        int n = tcp_recv_slot(0, ch, sizeof(ch) - 1, 180);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                char c = (char)ch[i];
+                if (c == '\r') continue;
+                if (acc_len + 1 < sizeof(acc)) acc[acc_len++] = c;
+                if (c == '\n') {
+                    acc[acc_len] = '\0';
+                    /* Scan the latest completed line in acc */
+                    uint32_t ls = acc_len >= 2 ? acc_len - 2 : 0;
+                    while (ls > 0 && acc[ls - 1] != '\n') ls--;
+                    const char *ln = acc + ls;
+                    if (ln[0] >= '0' && ln[0] <= '9' &&
+                        ln[1] >= '0' && ln[1] <= '9' &&
+                        ln[2] >= '0' && ln[2] <= '9') {
+                        int cval = (ln[0] - '0') * 100 + (ln[1] - '0') * 10 + (ln[2] - '0');
+                        if (!prefix[0]) {
+                            if (ln[3] == '-') {
+                                prefix[0] = ln[0]; prefix[1] = ln[1];
+                                prefix[2] = ln[2]; prefix[3] = ' ';
+                                prefix[4] = '\0';
+                            } else if (ln[3] == ' ' || ln[3] == '\n' || ln[3] == '\0') {
+                                code = cval;
+                                if (line_buf && line_cap > 0) k_strncpy(line_buf, ln, line_cap);
+                                return code;
+                            }
+                        } else if (k_strncmp(ln, prefix, 4) == 0) {
+                            code = cval;
+                            if (line_buf && line_cap > 0) k_strncpy(line_buf, ln, line_cap);
+                            return code;
+                        }
+                    }
+                }
+            }
+        } else if (n == 0 || n == -1) {
+            break;
+        }
+        if (kbd_check_ctrl_c()) break;
+    }
+    acc[acc_len] = '\0';
+    if (line_buf && line_cap > 0 && !line_buf[0]) k_strncpy(line_buf, acc, line_cap);
+    return code;
+}
+
+static bool ftp_send_cmd(const char *cmd, const char *arg, char *reply, uint32_t rcap, int *out_code) {
+    char line[256];
+    k_strncpy(line, cmd, sizeof(line) - 4);
+    if (arg && arg[0]) {
+        k_strcat(line, " ");
+        int rem = (int)sizeof(line) - (int)k_strlen(line) - 4;
+        if (rem > 0) k_strncpy(line + k_strlen(line), arg, (uint32_t)rem);
+    }
+    k_strcat(line, "\r\n");
+    if (!tcp_send_slot(0, line, (uint16_t)k_strlen(line))) {
+        if (out_code) *out_code = 0;
+        return false;
+    }
+    int code = ftp_read_reply(reply, rcap, 4500U);
+    if (out_code) *out_code = code;
+    return code > 0;
+}
+
+static bool ftp_parse_pasv(const char *reply, uint32_t fallback_ip, uint32_t *out_ip, uint16_t *out_port) {
+    const char *p = k_strchr(reply, '(');
+    if (!p) {
+        /* Some servers omit '(' and return "227 Entering Passive Mode h1,h2,h3,h4,p1,p2" */
+        p = reply;
+        while (*p && !(*p >= '0' && *p <= '9')) p++;
+        if (p == reply + 3 || k_strncmp(reply, "227", 3) == 0) {
+            p = reply + 3;
+            while (*p && !(*p >= '0' && *p <= '9')) p++;
+        }
+    } else {
+        p++;
+    }
+    uint32_t nums[6];
+    int cnt = 0;
+    while (*p && cnt < 6) {
+        if (*p >= '0' && *p <= '9') {
+            uint32_t v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10U + (uint32_t)(*p - '0'); p++; }
+            nums[cnt++] = v & 0xFFU;
+        } else {
+            p++;
+        }
+    }
+    if (cnt != 6) return false;
+    uint32_t ip = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3];
+    /* RFC 1918 NAT/Android FTP edge case: if server reports 0.0.0.0 or 127.0.0.1, reuse control IP */
+    if (ip == 0 || (ip >> 24) == 127U) ip = fallback_ip;
+    uint16_t port = (uint16_t)((nums[4] << 8) | nums[5]);
+    if (port == 0) return false;
+    *out_ip = ip;
+    *out_port = port;
+    return true;
+}
+
+static bool ftp_parse_epsv(const char *reply, uint16_t *out_port) {
+    const char *p = k_strchr(reply, '(');
+    if (!p) return false;
+    char delim = p[1];
+    if (!delim) return false;
+    /* Format: (|||port|) */
+    int bars = 0;
+    p++;
+    while (*p && bars < 3) {
+        if (*p == delim) bars++;
+        p++;
+    }
+    if (bars < 3 || !(*p >= '0' && *p <= '9')) return false;
+    uint32_t port = 0;
+    while (*p >= '0' && *p <= '9') { port = port * 10U + (uint32_t)(*p - '0'); p++; }
+    if (port == 0 || port > 65535U) return false;
+    *out_port = (uint16_t)port;
+    return true;
+}
+
+static bool ftp_open_data_pasv(uint32_t ctrl_ip, uint8_t *out_buf, uint32_t max_len) {
+    char reply[256];
+    int code = 0;
+    uint32_t data_ip = ctrl_ip;
+    uint16_t data_port = 0;
+
+    if (ftp_send_cmd("PASV", NULL, reply, sizeof(reply), &code) && code == 227 &&
+        ftp_parse_pasv(reply, ctrl_ip, &data_ip, &data_port)) {
+        return tcp_connect_slot(1, data_ip, data_port, out_buf, max_len);
+    }
+    if (ftp_send_cmd("EPSV", NULL, reply, sizeof(reply), &code) && code == 229 &&
+        ftp_parse_epsv(reply, &data_port)) {
+        return tcp_connect_slot(1, ctrl_ip, data_port, out_buf, max_len);
+    }
+    k_strcpy(g_last_tcp_err, reply[0] ? reply : "FTP PASV/EPSV falhou");
+    return false;
+}
+
+static uint32_t ftp_drain_data(uint32_t timeout_ms) {
+    tcp_conn_t *dc = &g_tcp_slots[1];
+    uint32_t t0 = timer_get_ms();
+    uint32_t last_rx = t0;
+    uint32_t prev_len = 0;
+    while ((timer_get_ms() - t0) < timeout_ms) {
+        net_poll();
+        if (dc->rx_len != prev_len) {
+            prev_len = dc->rx_len;
+            last_rx = timer_get_ms();
+        }
+        if (dc->peer_fin || dc->peer_rst || dc->state == TCP_CLOSED) break;
+        if (dc->rx_len >= dc->rx_cap) break;
+        if (dc->rx_len > 0 && (timer_get_ms() - last_rx) > 3500U) break;
+        if (kbd_check_ctrl_c()) break;
+        cpu_pause();
+    }
+    uint32_t got = dc->rx_len;
+    tcp_close_slot(1);
+    return got;
+}
+
+bool net_ftp_fetch(const char *url, uint8_t *out_buf, uint32_t max_len,
+                   uint32_t *out_len, bool *out_is_dir, bool force_list, bool verbose) {
+    if (out_len) *out_len = 0;
+    if (out_is_dir) *out_is_dir = false;
+    if (!g_cfg.nic_present || g_cfg.ip == 0 || !url || !out_buf || max_len < 64) {
+        k_strcpy(g_last_tcp_err, "Sem rede/IP (use DHCP ou USB)");
+        return false;
+    }
+
+    const char *p = url;
+    if (k_strncmp(p, "ftp://", 6) == 0) p += 6;
+
+    /* Optional user[:pass]@ */
+    char user[48]; k_strcpy(user, "anonymous");
+    char pass[48]; k_strcpy(pass, "aether@local");
+    const char *at = k_strchr(p, '@');
+    const char *slash = k_strchr(p, '/');
+    if (at && (!slash || at < slash)) {
+        int ui = 0;
+        while (p < at && *p != ':' && ui < 46) user[ui++] = *p++;
+        user[ui] = '\0';
+        if (*p == ':') {
+            p++;
+            int pi = 0;
+            while (p < at && pi < 46) pass[pi++] = *p++;
+            pass[pi] = '\0';
+        } else {
+            pass[0] = '\0';
+        }
+        p = at + 1;
+    }
+
+    char host[96];
+    char path[160];
+    uint16_t port = 21;
+    int hi = 0;
+    while (*p && *p != '/' && *p != ':' && hi < 94) host[hi++] = *p++;
+    host[hi] = '\0';
+    if (*p == ':') {
+        p++;
+        uint32_t pv = (uint32_t)k_atoi(p);
+        if (pv > 0 && pv <= 65535U) port = (uint16_t)pv;
+        while (*p && *p != '/') p++;
+    }
+    if (*p == '/') k_strncpy(path, p, sizeof(path));
+    else k_strcpy(path, "/");
+
+    uint32_t ip = 0;
+    if (!net_dns_resolve(host, &ip, verbose)) {
+        k_strcpy(g_last_tcp_err, "FTP: host/IP invalido");
+        return false;
+    }
+
+    if (!tcp_connect_slot(0, ip, port, NULL, 0)) {
+        return false;
+    }
+
+    char reply[256];
+    int code = ftp_read_reply(reply, sizeof(reply), 5000U);
+    if (code != 220 && code != 120) {
+        k_strcpy(g_last_tcp_err, reply[0] ? reply : "FTP sem banner 220");
+        tcp_close_slot(0);
+        return false;
+    }
+
+    /* Authentication (anonymous or custom credentials) */
+    if (!ftp_send_cmd("USER", user, reply, sizeof(reply), &code)) {
+        k_strcpy(g_last_tcp_err, "FTP USER falhou");
+        tcp_close_slot(0);
+        return false;
+    }
+    if (code == 331 || code == 332) {
+        if (!ftp_send_cmd("PASS", pass[0] ? pass : "aether@local", reply, sizeof(reply), &code)) {
+            k_strcpy(g_last_tcp_err, "FTP PASS falhou");
+            tcp_close_slot(0);
+            return false;
+        }
+    }
+    if (code != 230 && code != 202) {
+        k_strcpy(g_last_tcp_err, reply[0] ? reply : "FTP login recusado");
+        tcp_close_slot(0);
+        return false;
+    }
+
+    /* Binary mode for lossless .EXE / .AEX transfers */
+    ftp_send_cmd("TYPE", "I", reply, sizeof(reply), &code);
+
+    uint32_t plen = k_strlen(path);
+    bool want_dir = force_list || (plen == 0) || (k_strcmp(path, "/") == 0) || (path[plen - 1] == '/');
+
+    if (!want_dir) {
+        if (ftp_open_data_pasv(ip, out_buf, max_len)) {
+            const char *rpath = (path[0] == '/') ? (path + 1) : path;
+            bool ok_retr = ftp_send_cmd("RETR", rpath[0] ? rpath : path, reply, sizeof(reply), &code);
+            if (!ok_retr || code == 550 || code == 553) {
+                /* Might be full path from root */
+                tcp_close_slot(1);
+                if (ftp_open_data_pasv(ip, out_buf, max_len)) {
+                    ok_retr = ftp_send_cmd("RETR", path, reply, sizeof(reply), &code);
+                }
+            }
+            if (ok_retr && (code == 150 || code == 125)) {
+                uint32_t got = ftp_drain_data(25000U);
+                ftp_read_reply(reply, sizeof(reply), 2000U);
+                ftp_send_cmd("QUIT", NULL, reply, sizeof(reply), &code);
+                tcp_close_slot(0);
+                if (out_len) *out_len = got;
+                if (out_is_dir) *out_is_dir = false;
+                k_strcpy(g_last_tcp_err, "OK");
+                return true;
+            }
+            tcp_close_slot(1);
+            /* If RETR failed because path is a directory, auto-fallback to LIST */
+            want_dir = true;
+        }
+    }
+
+    if (want_dir) {
+        if (path[0] && k_strcmp(path, "/") != 0) {
+            if (!ftp_send_cmd("CWD", path, reply, sizeof(reply), &code) || code >= 500) {
+                if (path[0] == '/' && path[1]) {
+                    ftp_send_cmd("CWD", path + 1, reply, sizeof(reply), &code);
+                }
+            }
+        }
+        if (!ftp_open_data_pasv(ip, out_buf, max_len)) {
+            tcp_close_slot(0);
+            return false;
+        }
+        if (!ftp_send_cmd("LIST", NULL, reply, sizeof(reply), &code) || (code != 150 && code != 125)) {
+            tcp_close_slot(1);
+            if (!ftp_open_data_pasv(ip, out_buf, max_len) ||
+                !ftp_send_cmd("NLST", NULL, reply, sizeof(reply), &code) || (code != 150 && code != 125)) {
+                k_strcpy(g_last_tcp_err, reply[0] ? reply : "FTP LIST falhou");
+                tcp_close_slot(1);
+                tcp_close_slot(0);
+                return false;
+            }
+        }
+        uint32_t got = ftp_drain_data(12000U);
+        if (got < max_len) out_buf[got] = '\0';
+        ftp_read_reply(reply, sizeof(reply), 2000U);
+        ftp_send_cmd("QUIT", NULL, reply, sizeof(reply), &code);
+        tcp_close_slot(0);
+        if (out_len) *out_len = got;
+        if (out_is_dir) *out_is_dir = true;
+        k_strcpy(g_last_tcp_err, "OK");
+        return true;
+    }
+
+    tcp_close_slot(0);
+    return false;
+}
+
+/* -------------------------------------------------------------------------- */
 /* NTP Time Client (UDP port 123)                                             */
 /* -------------------------------------------------------------------------- */
 void net_ntp_query(const char *server) {
@@ -1790,4 +2223,76 @@ void net_print_stats(void) {
     vga_puts(" | TCP OoO RX: "); vga_print_dec(g_tcp_ooo_rx);
     vga_puts(" | DNS Cache Hits: "); vga_print_dec(g_dns_cache_hits);
     vga_putc('\n');
+}
+
+void net_get_debug_counts(uint32_t *out_tx, uint32_t *out_rx, uint32_t *out_arp, uint8_t *out_phy) {
+    uint32_t txp = 0, rxp = 0, txb = 0, rxb = 0;
+    uint16_t extra = 0;
+    uint8_t phy = 0;
+    if (g_nic_type == NIC_RTL8139) rtl8139_get_stats(&txp, &rxp, &txb, &rxb, &extra);
+    else if (g_nic_type == NIC_RTL8169) {
+        rtl8169_get_stats(&txp, &rxp, &txb, &rxb, &extra);
+        rtl8169_get_debug(&phy, NULL, NULL, NULL);
+    } else if (g_nic_type == NIC_USB_NET) usbnet_get_stats(&txp, &rxp, &txb, &rxb);
+    if (out_tx)  *out_tx  = txp;
+    if (out_rx)  *out_rx  = rxp;
+    if (out_arp) *out_arp = g_arp_rx_total;
+    if (out_phy) *out_phy = phy;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bare-Metal UDP Socket API (Direct LAN Peer-to-Peer without Central Server) */
+/* -------------------------------------------------------------------------- */
+bool net_udp_bind(uint16_t port) {
+    if (port == 0 || port == 68) return false;
+    g_udp_bound_port = port;
+    g_udp_rx_head = 0;
+    g_udp_rx_tail = 0;
+    for (int i = 0; i < UDP_P2P_SLOTS; i++) g_udp_rx_q[i].valid = false;
+    return true;
+}
+
+void net_udp_unbind(void) {
+    g_udp_bound_port = 0;
+    g_udp_rx_head = 0;
+    g_udp_rx_tail = 0;
+}
+
+bool net_udp_send(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                  const void *data, uint16_t len, bool broadcast) {
+    if (!g_cfg.nic_present || !data || len == 0 || len > UDP_P2P_MAX_PAY) return false;
+    if (broadcast) {
+        /* Use 255.255.255.255 with broadcast_mac=false so src_ip stays g_cfg.ip */
+        uint32_t bcast_ip = 0xFFFFFFFFU;
+        uint8_t seg[1472];
+        uint16_t total_len = (uint16_t)(sizeof(udp_hdr_t) + len);
+        udp_hdr_t *u = (udp_hdr_t *)seg;
+        u->src_port = htons(src_port);
+        u->dst_port = htons(dst_port);
+        u->len      = htons(total_len);
+        u->checksum = 0;
+        memcpy(seg + sizeof(udp_hdr_t), data, len);
+        uint16_t csum = transport_checksum(IP_PROTO_UDP, g_cfg.ip, bcast_ip, seg, total_len);
+        if (csum == 0) csum = 0xFFFFU;
+        u->checksum = htons(csum);
+        return ipv4_send(bcast_ip, IP_PROTO_UDP, seg, total_len, false);
+    }
+    return udp_send(dst_ip, src_port, dst_port, data, len, false);
+}
+
+int net_udp_recv(uint32_t *out_src_ip, uint16_t *out_src_port,
+                 uint8_t *out_buf, uint16_t max_len) {
+    if (!g_udp_bound_port || !out_buf || max_len == 0) return 0;
+    net_poll();
+    if (g_udp_rx_tail == g_udp_rx_head) return 0;
+    udp_p2p_slot_t *sl = &g_udp_rx_q[g_udp_rx_tail];
+    g_udp_rx_tail = (uint8_t)((g_udp_rx_tail + 1U) % UDP_P2P_SLOTS);
+    if (!sl->valid) return 0;
+    uint16_t copy = sl->len;
+    if (copy > max_len) copy = max_len;
+    memcpy(out_buf, sl->data, copy);
+    if (out_src_ip) *out_src_ip = sl->src_ip;
+    if (out_src_port) *out_src_port = sl->src_port;
+    sl->valid = false;
+    return (int)copy;
 }

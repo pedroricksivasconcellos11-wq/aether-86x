@@ -47,6 +47,29 @@ void pci_enable_bus_master(const pci_device_t *dev) {
     pci_cfg_write16(dev->bus, dev->slot, dev->func, 0x04, cmd);
 }
 
+void pci_wake_d0(const pci_device_t *dev) {
+    if (!dev) return;
+    uint16_t sts = pci_cfg_read16(dev->bus, dev->slot, dev->func, 0x06);
+    if (sts & 0x0010U) { /* Capabilities List present */
+        uint8_t cap = (uint8_t)(pci_cfg_read16(dev->bus, dev->slot, dev->func, 0x34) & 0xFCU);
+        for (int hops = 0; hops < 16 && cap >= 0x40U; hops++) {
+            uint16_t hdr = pci_cfg_read16(dev->bus, dev->slot, dev->func, cap);
+            if ((hdr & 0xFFU) == 0x01U) { /* PCI Power Management Capability */
+                uint16_t pmcsr = pci_cfg_read16(dev->bus, dev->slot, dev->func, (uint8_t)(cap + 4U));
+                if ((pmcsr & 0x0003U) != 0U || (pmcsr & 0x8000U) != 0U) {
+                    /* Transition to D0 (00) and clear PME_Status if set */
+                    pci_cfg_write16(dev->bus, dev->slot, dev->func, (uint8_t)(cap + 4U),
+                                    (uint16_t)((pmcsr & ~0x0003U) | 0x8000U));
+                    for (volatile int d = 0; d < 20000; d++) io_wait();
+                }
+                break;
+            }
+            cap = (uint8_t)((hdr >> 8) & 0xFCU);
+        }
+    }
+    pci_enable_bus_master(dev);
+}
+
 void pci_scan(void) {
     g_dev_count = 0;
     for (uint32_t bus = 0; bus < 16; bus++) {
@@ -103,19 +126,105 @@ static const char *pci_name(const pci_device_t *d) {
     if (d->vendor_id == 0x10EC) {
         if (d->device_id == 0x8139) return "Realtek RTL8139 Fast Ethernet";
         if (d->device_id == 0x8136) return "Realtek RTL8101E/8136 Ethernet";
-        if (d->device_id == 0x8168) return "Realtek RTL8168 Gigabit Ethernet";
+        if (d->device_id == 0x8168 || d->device_id == 0x8161) return "Realtek RTL8168 Gigabit Ethernet";
         if (d->device_id == 0x8169) return "Realtek RTL8169 Gigabit Ethernet";
+        if (d->device_id == 0x8125) return "Realtek RTL8125 2.5GbE Ethernet";
+        if (d->device_id == 0x8176 || d->device_id == 0x8178 || d->device_id == 0x8179 || d->device_id == 0x818B)
+            return "Realtek RTL8188/8192CE Wi-Fi";
+        if (d->device_id == 0x8723 || d->device_id == 0xB723) return "Realtek RTL8723AE/BE Wi-Fi";
+        if (d->device_id == 0x8812 || d->device_id == 0x8821 || d->device_id == 0xC821)
+            return "Realtek RTL8821AE/CE Wi-Fi";
+        if (d->device_id == 0x8822 || d->device_id == 0xB822 || d->device_id == 0xC822)
+            return "Realtek RTL8822BE/CE Wi-Fi";
+        if (d->device_id == 0xB852) return "Realtek RTL8852BE Wi-Fi 6";
+        if (d->class_code == 0x02 && d->subclass == 0x80) return "Realtek PCIe Wi-Fi Controller";
         return "Realtek Network Device";
     }
+    if (d->vendor_id == 0x1969) {
+        switch (d->device_id) {
+            case 0x1026: case 0x1048: case 0x1062: case 0x1063:
+            case 0x1073: case 0x1083: case 0x1090: case 0x1091:
+            case 0x2048: case 0x2060: case 0x2062:
+                return "Atheros AR81xx Gigabit/FE";
+            case 0xE091: case 0xE0A1: case 0xE0B1:
+                return "Killer E2200/E2400/E2500 NIC";
+            default: return "Qualcomm Atheros Ethernet";
+        }
+    }
+    if (d->vendor_id == 0x1814 || d->vendor_id == 0x14C3) {
+        if (d->device_id == 0x3090) return "Ralink RT3090 802.11n Wi-Fi";
+        if (d->device_id == 0x3290) return "Ralink RT3290 Wi-Fi/BT";
+        if (d->device_id == 0x5390 || d->device_id == 0x539F) return "Ralink RT5390 802.11n Wi-Fi";
+        if (d->device_id == 0x7630 || d->device_id == 0x7662) return "MediaTek MT76xx Wi-Fi";
+        if (d->device_id == 0x7921 || d->device_id == 0x7961) return "MediaTek MT7921 Wi-Fi 6";
+        return "Ralink/MediaTek Wi-Fi";
+    }
     if (d->vendor_id == 0x168C) {
-        if (d->device_id == 0x001C) return "Atheros AR5007EG/AR242x Wi-Fi";
-        if (d->device_id == 0x0013) return "Atheros AR5212/AR5213 Wi-Fi";
-        return "Atheros Wi-Fi (AR242x/AR5xxx)";
+        switch (d->device_id) {
+            case 0x0013: return "Atheros AR5212/AR5213 Wi-Fi";
+            case 0x0014: case 0x0015: case 0x0016: case 0x0017:
+            case 0x0018: case 0x0019: case 0x001A: case 0x001B:
+            case 0x001D: case 0x1014:
+                return "Atheros AR5xxx/AR241x Wi-Fi";
+            case 0x001C: return "Atheros AR5007EG/AR242x Wi-Fi";
+            case 0x0023: case 0x0024: return "Atheros AR5416/AR5418 802.11n";
+            case 0x0029: case 0x002A: return "Atheros AR922x/AR9280 802.11n";
+            case 0x002B: case 0x002C: return "Atheros AR9285/AR2427 Wi-Fi";
+            case 0x002D: case 0x002E: return "Atheros AR9227/AR9287 802.11n";
+            case 0x0030: case 0x0033: return "Atheros AR93xx 802.11n";
+            case 0x0032: return "Atheros AR9485 802.11n";
+            case 0x0034: return "Atheros AR9462 802.11n";
+            case 0x0036: case 0x0037: return "Atheros QCA9565/AR956x Wi-Fi";
+            case 0xABCD: case 0xFF19: case 0xFF1C: case 0xFF1D:
+                return "Atheros Wi-Fi (Compat/EE)";
+            default: return "Atheros Wi-Fi (AR5xxx/AR9xxx)";
+        }
     }
     if (d->vendor_id == 0x14E4) {
         if (d->device_id == 0x4311 || d->device_id == 0x4312) return "Broadcom BCM4311/4312 Wi-Fi";
         if (d->device_id == 0x4315) return "Broadcom BCM4312 LP-PHY Wi-Fi";
+        if (d->device_id == 0x4318 || d->device_id == 0x4328 || d->device_id == 0x432B)
+            return "Broadcom BCM4318/432x Wi-Fi";
+        if (d->device_id == 0x4353 || d->device_id == 0x4357 || d->device_id == 0x4365 ||
+            d->device_id == 0x43A0 || d->device_id == 0x43B1 || d->device_id == 0x4727)
+            return "Broadcom BCM43xx/1313 Wi-Fi";
+        if (d->device_id == 0x1677 || d->device_id == 0x1681 || d->device_id == 0x1692 ||
+            d->device_id == 0x16B1 || d->device_id == 0x16B5)
+            return "Broadcom NetLink/NetXtreme NIC";
         return "Broadcom Wi-Fi/NIC";
+    }
+    if (d->vendor_id == 0x1AF4) {
+        if (d->device_id == 0x1000 || d->device_id == 0x1041) return "VirtIO Network (QEMU/KVM)";
+        if (d->device_id == 0x1001 || d->device_id == 0x1042) return "VirtIO Block Storage";
+        if (d->device_id == 0x1002 || d->device_id == 0x1045) return "VirtIO Memory Balloon";
+        if (d->device_id == 0x1003 || d->device_id == 0x1043) return "VirtIO Console/Serial";
+        if (d->device_id == 0x1004 || d->device_id == 0x1048) return "VirtIO SCSI Controller";
+        if (d->device_id == 0x1009 || d->device_id == 0x1049) return "VirtIO 9P Host Share";
+        if (d->device_id == 0x1050) return "VirtIO GPU Display";
+        return "VirtIO Paravirtual Device";
+    }
+    if (d->vendor_id == 0x15AD) {
+        if (d->device_id == 0x0405) return "VMware SVGA II Graphics";
+        if (d->device_id == 0x07B0) return "VMware VMXNET3 Ethernet";
+        if (d->device_id == 0x0740) return "VMware VMCI Device";
+        return "VMware Virtual Device";
+    }
+    if (d->vendor_id == 0x80EE) {
+        if (d->device_id == 0xBEEF) return "VirtualBox Graphics Adapter";
+        if (d->device_id == 0xCAFE) return "VirtualBox Guest Additions";
+        return "VirtualBox Virtual Device";
+    }
+    if (d->vendor_id == 0x1002) {
+        if (d->class_code == 0x03) return "AMD/ATI Radeon GPU (VESA LFB)";
+        if (d->class_code == 0x04) return "AMD HDMI/DP HD Audio";
+        return "AMD/ATI PCIe Device";
+    }
+    if (d->vendor_id == 0x1022) {
+        if (d->class_code == 0x01 && d->subclass == 0x06) return "AMD SATA AHCI Controller";
+        if (d->class_code == 0x04) return "AMD HD Audio Controller";
+        if (d->class_code == 0x0C && d->subclass == 0x03) return "AMD USB Controller";
+        if (d->class_code == 0x0C && d->subclass == 0x05) return "AMD SMBus Controller";
+        return "AMD Chipset Device";
     }
     if (d->vendor_id == 0x1180) {
         if (d->class_code == 0x0C && d->subclass == 0x00) return "Ricoh IEEE 1394 FireWire";
@@ -124,7 +233,30 @@ static const char *pci_name(const pci_device_t *d) {
         if (d->class_code == 0x06 && d->subclass == 0x07) return "Ricoh CardBus Bridge";
         return "Ricoh Notebook Controller";
     }
+    if (d->vendor_id == 0x10DE) {
+        if (d->device_id == 0x1244) return "NVIDIA GeForce GTX 550 Ti (GF116)";
+        if (d->device_id == 0x1241) return "NVIDIA GeForce GT 545 (GF116)";
+        if (d->device_id == 0x1243) return "NVIDIA GeForce GT 545 (GF116)";
+        if (d->device_id == 0x1245) return "NVIDIA GeForce GTS 450 (GF116)";
+        if (d->device_id == 0x0DC4) return "NVIDIA GeForce GTS 450 (GF106)";
+        if (d->device_id == 0x0BEE || d->device_id == 0x0BE4 || d->device_id == 0x0BEA || d->device_id == 0x0E09) {
+            return "NVIDIA GF116 HDMI/DP HD Audio";
+        }
+        if (d->class_code == 0x03) return "NVIDIA GeForce GPU (VESA LFB)";
+        if (d->class_code == 0x04 && d->subclass == 0x03) return "NVIDIA HD Audio Controller";
+        return "NVIDIA PCIe Device";
+    }
     if (d->vendor_id == 0x8086) {
+        /* Intel Core i5-650 (Clarkdale) & Intel 5-Series (H55/H57/P55) Desktop */
+        if (d->device_id == 0x0040 || d->device_id == 0x0044) return "Intel Clarkdale DRAM (i5-650)";
+        if (d->device_id == 0x0041) return "Intel Clarkdale PCIe x16 Root";
+        if (d->device_id == 0x3B02 || d->device_id == 0x3B06 || d->device_id == 0x3B08 ||
+            d->device_id == 0x3B0A || d->device_id == 0x3B16) return "Intel 5-Series H55/P55 LPC";
+        if (d->device_id == 0x3B22 || d->device_id == 0x3B23 || d->device_id == 0x3B29 ||
+            d->device_id == 0x3B2F) return "Intel 5-Series SATA AHCI";
+        if (d->device_id == 0x3B30) return "Intel 5-Series SMBus Controller";
+        if (d->device_id == 0x3B34 || d->device_id == 0x3B3C) return "Intel 5-Series USB 2.0 EHCI";
+        if (d->device_id == 0x3B56) return "Intel 5-Series HD Audio";
         if (d->device_id == 0x2A00) return "Intel GM965/GL960 Host Bridge";
         if (d->device_id == 0x2A02 || d->device_id == 0x2A03 || d->device_id == 0x2A12) return "Intel GMA X3100 Graphics";
         if (d->device_id == 0x284B) return "Intel ICH8M HD Audio";
@@ -147,7 +279,26 @@ static const char *pci_name(const pci_device_t *d) {
             return "Intel Bay Trail eMMC/SDIO Host";
         }
         if (d->device_id >= 0x0F41 && d->device_id <= 0x0F47) return "Intel Bay Trail Serial IO I2C";
-        if (d->device_id == 0x100E) return "Intel e1000 Ethernet (QEMU)";
+        /* Intel Gigabit Ethernet (e1000 / e1000e / I217 / I218 / I219) */
+        if (d->device_id == 0x100E || d->device_id == 0x100F) return "Intel e1000 Gigabit Ethernet";
+        if (d->device_id == 0x10D3 || d->device_id == 0x10EA || d->device_id == 0x10F5)
+            return "Intel e1000e / 8257x Ethernet";
+        if (d->device_id == 0x1502 || d->device_id == 0x1503 || d->device_id == 0x153A ||
+            d->device_id == 0x153B || d->device_id == 0x155A || d->device_id == 0x156F ||
+            d->device_id == 0x1570 || d->device_id == 0x15B7 || d->device_id == 0x15B8 ||
+            d->device_id == 0x15D7 || d->device_id == 0x15D8)
+            return "Intel I217/I218/I219 GbE";
+        /* Intel Wireless (Centrino / AC / Wi-Fi 6 AX) */
+        if (d->device_id == 0x0082 || d->device_id == 0x0085 || d->device_id == 0x0887 ||
+            d->device_id == 0x4222 || d->device_id == 0x422B || d->device_id == 0x4230 ||
+            d->device_id == 0x4232 || d->device_id == 0x4235 || d->device_id == 0x4238 || d->device_id == 0x4239)
+            return "Intel Centrino Wireless-N";
+        if (d->device_id == 0x08B1 || d->device_id == 0x08B2 || d->device_id == 0x095A ||
+            d->device_id == 0x24F3 || d->device_id == 0x24FD || d->device_id == 0x2526 ||
+            d->device_id == 0x3165 || d->device_id == 0x3166 || d->device_id == 0x9DF0 || d->device_id == 0xA370)
+            return "Intel Dual Band AC Wi-Fi";
+        if (d->device_id == 0x2723 || d->device_id == 0x2725 || d->device_id == 0x06F0 || d->device_id == 0x51F0)
+            return "Intel Wi-Fi 6 AX200/AX210";
         if (d->class_code == 0x06 && d->subclass == 0x00) return "Intel Host Bridge";
         if (d->class_code == 0x06 && d->subclass == 0x01) return "Intel LPC / ICH8M Southbridge";
         if (d->class_code == 0x03) return "Intel Video Controller";
@@ -159,6 +310,7 @@ static const char *pci_name(const pci_device_t *d) {
         if (d->class_code == 0x0C && d->subclass == 0x80) return "Intel Serial IO (I2C/SPI)";
         if (d->class_code == 0x04 && d->subclass == 0x03) return "Intel HD Audio";
         if (d->class_code == 0x04 && d->subclass == 0x01) return "Intel SST Audio (LPE)";
+        if (d->class_code == 0x01 && d->subclass == 0x08) return "Intel NVMe SSD Controller";
         if (d->class_code == 0x01 && d->subclass == 0x06) return "Intel SATA AHCI Controller";
         if (d->class_code == 0x01) return "Intel SATA/PATA Storage";
         return "Intel Chipset Device";
@@ -166,6 +318,7 @@ static const char *pci_name(const pci_device_t *d) {
     if (d->class_code == 0x02 && d->subclass == 0x00) return "Ethernet Controller";
     if (d->class_code == 0x02 && d->subclass == 0x80) return "Wi-Fi Wireless Controller";
     if (d->class_code == 0x03) return "VGA/GPU Display Controller";
+    if (d->class_code == 0x01 && d->subclass == 0x08 && d->prog_if == 0x02) return "NVMe SSD (PCIe Storage)";
     if (d->class_code == 0x01 && d->subclass == 0x06) return "SATA AHCI Controller";
     if (d->class_code == 0x01) return "Storage Controller (IDE/SATA)";
     if (d->class_code == 0x08 && d->subclass == 0x05) return "SD/MMC Card Reader (SDHCI)";

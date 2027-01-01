@@ -7,6 +7,8 @@
 #include "disk.h"
 #include "kheap.h"
 #include "string.h"
+#include "hda.h"
+#include "timer.h"
 
 #define FAT_ATTR_RO      0x01U
 #define FAT_ATTR_HIDDEN  0x02U
@@ -44,6 +46,8 @@ static uint32_t      g_cwd_clus = 2;
 static char          g_cwd_path[FAT32_MAX_PATH] = "/";
 static char          g_err[96] = "";
 static uint8_t       g_sec_buf[512];
+static uint32_t      g_fat_cache_sec = 0xFFFFFFFFU;
+static uint8_t       g_fat_cache_buf[512];
 
 static inline uint16_t rd16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -92,8 +96,14 @@ static uint32_t fat_get(uint32_t clus) {
     uint32_t off = clus * 4U;
     uint32_t sec = g_vol.fat_start_lba + (off / 512U);
     uint32_t ent_off = off % 512U;
-    if (!disk_read(g_vol.dev_idx, sec, 1, g_sec_buf)) return FAT_EOC_MARK;
-    return rd32(g_sec_buf + ent_off) & 0x0FFFFFFFU;
+    if (g_fat_cache_sec != sec) {
+        if (!disk_read(g_vol.dev_idx, sec, 1, g_fat_cache_buf)) {
+            g_fat_cache_sec = 0xFFFFFFFFU;
+            return FAT_EOC_MARK;
+        }
+        g_fat_cache_sec = sec;
+    }
+    return rd32(g_fat_cache_buf + ent_off) & 0x0FFFFFFFU;
 }
 
 static bool fat_set(uint32_t clus, uint32_t val) {
@@ -109,6 +119,9 @@ static bool fat_set(uint32_t clus, uint32_t val) {
         uint32_t nv  = (old & 0xF0000000U) | (val & 0x0FFFFFFFU);
         wr32(g_sec_buf + ent_off, nv);
         if (!disk_write(g_vol.dev_idx, sec, 1, g_sec_buf)) return false;
+        if (g_fat_cache_sec == sec) {
+            memcpy(g_fat_cache_buf, g_sec_buf, 512);
+        }
     }
     return true;
 }
@@ -639,6 +652,7 @@ bool fat32_mount(int dev_idx) {
         }
     }
 
+    g_fat_cache_sec = 0xFFFFFFFFU;
     g_cwd_clus = root;
     k_strcpy(g_cwd_path, "/");
     return true;
@@ -646,6 +660,7 @@ bool fat32_mount(int dev_idx) {
 
 bool fat32_init(void) {
     memset(&g_vol, 0, sizeof(g_vol));
+    g_fat_cache_sec = 0xFFFFFFFFU;
     int n = disk_count();
     /* Pass 1: prefer genuine Aether-x86 media */
     for (int i = 0; i < n; i++) {
@@ -666,6 +681,7 @@ bool fat32_init(void) {
 
 void fat32_unmount(void) {
     memset(&g_vol, 0, sizeof(g_vol));
+    g_fat_cache_sec = 0xFFFFFFFFU;
     g_cwd_clus = 2;
     k_strcpy(g_cwd_path, "/");
 }
@@ -832,7 +848,49 @@ bool fat32_read_file(const char *path, void *buf, uint32_t max_bytes, uint32_t *
     uint32_t guard = 0;
     uint8_t *dst = (uint8_t *)buf;
 
-    while (done < to_read && valid_clus(clus) && guard++ < g_vol.total_clusters) {
+    const disk_dev_t *fdev = disk_get(g_vol.dev_idx);
+    uint32_t max_batch = (fdev && fdev->usb_idx < 0) ? 64U : 8U;
+    uint32_t pump_ctr = 0;
+    while (done < to_read && valid_clus(clus) && guard < g_vol.total_clusters) {
+        uint32_t rem = to_read - done;
+        if (rem >= 512U) {
+            /* Coalesce contiguous clusters into fast multi-sector reads */
+            uint32_t max_full_secs = rem / 512U;
+            uint32_t batch_cap = (max_full_secs < max_batch) ? max_full_secs : max_batch;
+            uint32_t run_lba = clus_to_lba(clus);
+            uint32_t run_secs = 0;
+            uint32_t cur = clus;
+
+            while (run_secs + g_vol.sec_per_clus <= batch_cap && valid_clus(cur) && guard < g_vol.total_clusters) {
+                run_secs += g_vol.sec_per_clus;
+                guard++;
+                uint32_t nxt = fat_get(cur);
+                if (nxt == cur + 1U && nxt < FAT_EOC && valid_clus(nxt)) {
+                    cur = nxt;
+                } else {
+                    cur = nxt;
+                    break;
+                }
+            }
+
+            if (run_secs > 0) {
+                if (!disk_read(g_vol.dev_idx, run_lba, (uint8_t)run_secs, dst + done)) {
+                    set_err("Erro de leitura do arquivo.");
+                    return false;
+                }
+                done += run_secs * 512U;
+                clus = cur;
+                pump_ctr += run_secs;
+                if (pump_ctr >= 32U) {
+                    pump_ctr = 0;
+                    hda_tick(timer_get_ms());
+                }
+                continue;
+            }
+        }
+
+        /* Partial sector tail or single-cluster non-aligned end */
+        guard++;
         for (uint32_t s = 0; s < g_vol.sec_per_clus && done < to_read; s++) {
             if (!read_clus_sec(clus, s, g_sec_buf)) {
                 set_err("Erro de leitura do arquivo.");

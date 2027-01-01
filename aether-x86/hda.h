@@ -36,9 +36,16 @@ void hda_stop(void);
 void hda_shutdown(void);
 bool hda_is_playing(void);
 void hda_play_sfx(uint32_t freq_hz, uint32_t duration_ms);
+void hda_play_noise(uint32_t duration_ms);
 void hda_play_test_tone(void);
+
+bool hda_hdmi_found(void);
+const char *hda_hdmi_get_status(void);
 
 /* Non-blocking audio pump: call regularly from GUI loop */
 void hda_tick(uint32_t now_ms);
+
+/* Mix external 11025 Hz 16-bit stereo PCM buffer (e.g. DOOM SFX) cleanly into HDA */
+void hda_mix_pcm_11k(const int16_t *stereo_frames, uint32_t frame_count);
 
 #endif

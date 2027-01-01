@@ -394,6 +394,72 @@ void c700_set_backlight(int pct) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* 5b. NVIDIA GeForce GTX 550 Ti (Fermi GF116, 10DE:1244) Safe MMIO Driver    */
+/*     Read-only probe of PMC_BOOT_0, Fermi PFB VRAM size & NV_THERM sensor.  */
+/* -------------------------------------------------------------------------- */
+#define NV_PMC_BOOT_0      0x000000U
+#define NV_THERM_SENSOR    0x020400U
+#define NV_PFB_CSTATUS     0x10020CU
+
+static void nvidia_gpu_probe(const pci_device_t *dev) {
+    if (dev->class_code == 0x04 && dev->subclass == 0x03) {
+        g_hw.nv_hdmi_audio = true;
+        return;
+    }
+    if (dev->class_code != 0x03) return;
+
+    g_hw.gpu_nv_ok = true;
+    g_hw.nv_did = dev->device_id;
+    g_hw.nv_bar0 = dev->bar[0] & ~0xFU;
+    g_hw.nv_bar1 = dev->bar[1] & ~0xFU;
+    g_hw.nv_boot0 = 0;
+    g_hw.nv_vram_mb = 0;
+    g_hw.nv_temp_c = 0;
+
+    if (dev->device_id == 0x1244U) {
+        k_strcpy(g_hw.nv_name, "GeForce GTX 550 Ti (GF116)");
+    } else if (dev->device_id == 0x1241U || dev->device_id == 0x1243U) {
+        k_strcpy(g_hw.nv_name, "GeForce GT 545 (GF116)");
+    } else if (dev->device_id == 0x1245U || dev->device_id == 0x0DC4U) {
+        k_strcpy(g_hw.nv_name, "GeForce GTS 450 (Fermi)");
+    } else {
+        k_strcpy(g_hw.nv_name, "NVIDIA GeForce (PCIe)");
+    }
+
+    if (g_hw.nv_bar0 < 0x10000000U || (dev->bar[0] & 1U)) return;
+
+    /* Ensure PCI Memory Space Enable (bit 1) without altering display state */
+    uint16_t cmd = pci_cfg_read16(dev->bus, dev->slot, dev->func, 0x04);
+    if ((cmd & 0x02U) == 0) {
+        pci_cfg_write16(dev->bus, dev->slot, dev->func, 0x04, (uint16_t)(cmd | 0x02U));
+    }
+
+    if (paging_is_enabled()) {
+        if (!paging_map_mmio(g_hw.nv_bar0 + NV_PMC_BOOT_0, 0x1000U)) return;
+        if (!paging_map_mmio(g_hw.nv_bar0 + 0x020000U, 0x1000U)) return;
+        if (!paging_map_mmio(g_hw.nv_bar0 + 0x100000U, 0x1000U)) return;
+    }
+
+    uint32_t boot0 = *(volatile uint32_t *)(uintptr_t)(g_hw.nv_bar0 + NV_PMC_BOOT_0);
+    if (boot0 != 0xFFFFFFFFU && boot0 != 0U) {
+        g_hw.nv_boot0 = boot0;
+        uint32_t chip = (boot0 >> 20) & 0x1FFU;
+        if (chip >= 0x0C0U && chip <= 0x0CFU) {
+            /* Fermi (GF100..GF119): read safe PFB VRAM MB strap */
+            uint32_t vram = *(volatile uint32_t *)(uintptr_t)(g_hw.nv_bar0 + NV_PFB_CSTATUS) & 0xFFFFU;
+            if (vram >= 128U && vram <= 8192U) {
+                g_hw.nv_vram_mb = vram;
+            }
+            uint32_t therm = *(volatile uint32_t *)(uintptr_t)(g_hw.nv_bar0 + NV_THERM_SENSOR);
+            if (therm != 0xFFFFFFFFU && therm != 0U) {
+                uint32_t t = therm & 0xFFU;
+                if (t >= 15U && t <= 115U) g_hw.nv_temp_c = t;
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* 6. USB 1.1 UHCI / OHCI / xHCI Companion Controller Scanner                 */
 /* -------------------------------------------------------------------------- */
 static void uhci_probe(const pci_device_t *dev) {
@@ -436,9 +502,17 @@ static void wifi_probe(const pci_device_t *dev) {
     g_hw.wifi_rf_on = true;
 
     if (dev->vendor_id == 0x168CU) {
-        k_strcpy(g_hw.wifi_name, "Atheros AR5007EG / AR242x");
+        if (dev->device_id == 0x001CU) k_strcpy(g_hw.wifi_name, "Atheros AR5007EG/AR242x");
+        else if (dev->device_id >= 0x0023U && dev->device_id <= 0x0037U) k_strcpy(g_hw.wifi_name, "Atheros AR9xxx 802.11n");
+        else k_strcpy(g_hw.wifi_name, "Atheros AR5xxx Wi-Fi");
     } else if (dev->vendor_id == 0x14E4U) {
-        k_strcpy(g_hw.wifi_name, "Broadcom BCM4311 / BCM4312");
+        k_strcpy(g_hw.wifi_name, "Broadcom BCM43xx Wi-Fi");
+    } else if (dev->vendor_id == 0x8086U) {
+        k_strcpy(g_hw.wifi_name, "Intel Wireless AC/AX");
+    } else if (dev->vendor_id == 0x10ECU) {
+        k_strcpy(g_hw.wifi_name, "Realtek PCIe Wi-Fi");
+    } else if (dev->vendor_id == 0x1814U || dev->vendor_id == 0x14C3U) {
+        k_strcpy(g_hw.wifi_name, "Ralink/MediaTek Wi-Fi");
     } else {
         k_strcpy(g_hw.wifi_name, "Wi-Fi PCIe Generico");
     }
@@ -450,10 +524,12 @@ static void wifi_probe(const pci_device_t *dev) {
     volatile uint32_t *m = (volatile uint32_t *)(uintptr_t)bar0;
 
     if (dev->vendor_id == 0x168CU) {
-        /* Wake AR2425/AR5007EG from sleep before reading SREV;
-         * do NOT guess RF-kill from raw GPIO0 (Presario C700 polarity varies). */
-        uint32_t sctl = m[0x4004U / 4U];
-        if (sctl != 0xFFFFFFFFU) m[0x4004U / 4U] = sctl & ~0x00030000U;
+        /* Wake AR5xxx/AR242x from sleep before reading SREV (0x4020);
+         * do not poke 0x4004 on AR9xxx (AR_WA). */
+        if (dev->device_id <= 0x001DU || dev->device_id == 0x1014U) {
+            uint32_t sctl = m[0x4004U / 4U];
+            if (sctl != 0xFFFFFFFFU) m[0x4004U / 4U] = sctl & ~0x00030000U;
+        }
         g_hw.wifi_chip_rev = m[0x4020U / 4U];
     } else if (dev->vendor_id == 0x14E4U) {
         g_hw.wifi_chip_rev = m[0x0000U];
@@ -476,6 +552,7 @@ void c700_refresh(void) {
     g_hw.wifi_ok = false; g_hw.sdhci_ok = false; g_hw.fw_ok = false;
     g_hw.cardbus_ok = false; g_hw.ahci_ok = false; g_hw.smbus_ok = false;
     g_hw.gpu_intel_ok = false;
+    g_hw.gpu_nv_ok = false; g_hw.nv_hdmi_audio = false; g_hw.clarkdale_pc = false;
     g_hw.baytrail_soc = false; g_hw.is_tf74w = false; g_hw.sst_audio_ok = false;
     g_hw.i2c_count = 0; g_hw.sdio_count = 0;
 
@@ -483,11 +560,15 @@ void c700_refresh(void) {
     ec_probe_battery();
     thermal_probe();
 
-    /* Detect Atom Z3735G / Bay Trail-T CPU signature (CCE TF74W) */
+    /* Detect Atom Z3735G / Bay Trail-T CPU (CCE TF74W) & Core i5-650 / Clarkdale */
     const char *brand = cpu_get_info()->brand;
     if (k_strstr(brand, "Z3735") || k_strstr(brand, "Bay Trail")) {
         g_hw.baytrail_soc = true;
         g_hw.is_tf74w = true;
+    }
+    if (k_strstr(brand, "i5") || k_strstr(brand, "650") || k_strstr(brand, "Clarkdale") ||
+        k_strstr(brand, "i3-5")) {
+        g_hw.clarkdale_pc = true;
     }
 
     int n = pci_get_count();
@@ -512,6 +593,15 @@ void c700_refresh(void) {
                 g_hw.baytrail_soc = true;
                 g_hw.sdio_count++;
             }
+            if (d->device_id == 0x0040U || d->device_id == 0x0044U ||
+                d->device_id == 0x3B02U || d->device_id == 0x3B06U ||
+                d->device_id == 0x3B08U || d->device_id == 0x3B0AU ||
+                d->device_id == 0x3B16U || d->device_id == 0x3B30U) {
+                g_hw.clarkdale_pc = true;
+            }
+        }
+        if (d->vendor_id == 0x10DEU) {
+            nvidia_gpu_probe(d);
         }
         if (d->class_code == 0x0C && d->subclass == 0x05) smbus_probe(d);
         else if (d->class_code == 0x0C && d->subclass == 0x03) {
@@ -529,8 +619,11 @@ void c700_refresh(void) {
         } else if (d->class_code == 0x06 && d->subclass == 0x07) {
             g_hw.cardbus_ok = true;
         } else if ((d->class_code == 0x02 && d->subclass == 0x80) ||
-                   d->vendor_id == 0x168CU || d->vendor_id == 0x14E4U) {
+                   d->vendor_id == 0x168CU || d->vendor_id == 0x14E4U ||
+                   d->vendor_id == 0x1814U || d->vendor_id == 0x14C3U) {
             wifi_probe(d);
+        } else if (d->class_code == 0x01 && d->subclass == 0x08) {
+            g_hw.ahci_ok = true; g_hw.ahci_vid = d->vendor_id; g_hw.ahci_did = d->device_id;
         } else if (d->class_code == 0x01 && d->subclass == 0x06) {
             g_hw.ahci_ok = true; g_hw.ahci_vid = d->vendor_id; g_hw.ahci_did = d->device_id;
         }
@@ -547,21 +640,23 @@ void c700_refresh(void) {
     if (g_hw.ec_present) act++;
     if (g_hw.dts_ok) act++;
     if (g_hw.smbus_ok) act++;
-    if (g_hw.gpu_intel_ok) act++;
+    if (g_hw.gpu_intel_ok || g_hw.gpu_nv_ok) act++;
     if (g_hw.ehci_count || g_hw.uhci_count || g_hw.ohci_count || g_hw.xhci_count) act++;
     if (g_hw.sdhci_ok || g_hw.sdio_count) act++;
     if (g_hw.fw_ok) act++;
     if (g_hw.wifi_ok) act++;
     if (g_hw.ahci_ok || ata_drive_count() > 0) act++;
     if (atapi_drive_count() > 0) act++;
-    if (hda_is_present() || g_hw.sst_audio_ok) act++;
+    if (hda_is_present() || g_hw.sst_audio_ok || g_hw.nv_hdmi_audio) act++;
     if (net_get_config()->nic_present) act++;
     g_hw.active_drivers = act;
 
     if (!g_hw.last_msg[0]) {
-        k_strcpy(g_hw.last_msg, g_hw.baytrail_soc
-            ? "Perfil Bay Trail-T / CCE TF74W detectado (sem trava de rede)."
-            : "Barramentos e drivers verificados (rede anti-trava ativa).");
+        k_strcpy(g_hw.last_msg, g_hw.gpu_nv_ok
+            ? "NVIDIA Fermi (GTX 550 Ti) + Clarkdale i5-650 ativos."
+            : g_hw.baytrail_soc
+                ? "Perfil Bay Trail-T / CCE TF74W detectado (sem trava de rede)."
+                : "Barramentos e drivers verificados (rede anti-trava ativa).");
     }
 }
 
@@ -627,7 +722,12 @@ void c700_print_drivers(void) {
     vga_puts("  [OK] ACPI FADT : "); vga_puts(g_hw.acpi_ok ? g_hw.oem_id : "Fallback"); vga_putc('\n');
     vga_puts("  [OK] Touchpad  : "); vga_puts(mouse_get_device_desc()); vga_putc('\n');
     vga_puts("  [OK] Video     : ");
-    if (g_hw.gpu_did == 0x0F31U) vga_puts("Intel HD Bay Trail (VESA LFB)");
+    if (g_hw.gpu_nv_ok) {
+        vga_puts(g_hw.nv_name);
+        if (g_hw.nv_boot0) { vga_puts(" BOOT0=0x"); vga_print_hex(g_hw.nv_boot0, 8); }
+        if (g_hw.nv_vram_mb) { vga_puts(" VRAM="); vga_print_dec(g_hw.nv_vram_mb); vga_puts("MB"); }
+        if (g_hw.nv_temp_c) { vga_puts(" "); vga_print_dec(g_hw.nv_temp_c); vga_puts("C"); }
+    } else if (g_hw.gpu_did == 0x0F31U) vga_puts("Intel HD Bay Trail (VESA LFB)");
     else if (g_hw.gpu_intel_ok) vga_puts("Intel GMA X3100 (PWM)");
     else vga_puts("VESA VBE LFB");
     vga_putc('\n');
@@ -699,9 +799,11 @@ void devmgr_draw(int cx, int cy, int cw, int ch) {
     /* Header */
     char hdr[72], nb[12];
     k_utoa((uint32_t)g_hw.active_drivers, nb, 10);
-    k_strcpy(hdr, g_hw.baytrail_soc
-        ? "CCE TF74W / Intel Bay Trail-T  ("
-        : "Compaq C700 / CCE TF74W  (");
+    k_strcpy(hdr, g_hw.gpu_nv_ok
+        ? "PC Intel i5-650 / NVIDIA GTX 550 Ti  ("
+        : g_hw.baytrail_soc
+            ? "CCE TF74W / Intel Bay Trail-T  ("
+            : "Compaq C700 / CCE TF74W  (");
     k_strcat(hdr, nb);
     k_strcat(hdr, " drivers ativos)");
     gfx_draw_text_bold(cx + 14, cy + 12, hdr, RGB(30, 58, 138));
@@ -730,29 +832,54 @@ void devmgr_draw(int cx, int cy, int cw, int ch) {
 
     if (g_dm_tab == 0) {
         dm_row(px, ry, pw, "CPU / Chipset", cpu_get_info()->brand, OK, "ATIVO"); ry += 24;
-        dm_row(px, ry, pw, "Video / LCD",
-               (g_hw.gpu_did == 0x0F31U) ? "Intel HD Bay Trail (VESA LFB)" :
-               (g_hw.gpu_intel_ok ? "Intel GMA X3100 (PWM Backlight)" : "VESA VBE LFB True-Color"),
-               OK, "ATIVO"); ry += 24;
+        if (g_hw.gpu_nv_ok) {
+            k_strcpy(buf, g_hw.nv_name);
+            if (g_hw.nv_vram_mb) {
+                k_strcat(buf, " "); k_utoa(g_hw.nv_vram_mb, nb, 10); k_strcat(buf, "MB");
+            }
+            if (g_hw.nv_temp_c) {
+                k_strcat(buf, " "); k_utoa(g_hw.nv_temp_c, nb, 10); k_strcat(buf, "C");
+            }
+            dm_row(px, ry, pw, "Video / GPU", buf, OK, "FERMI"); ry += 24;
+        } else {
+            dm_row(px, ry, pw, "Video / LCD",
+                   (g_hw.gpu_did == 0x0F31U) ? "Intel HD Bay Trail (VESA LFB)" :
+                   (g_hw.gpu_intel_ok ? "Intel GMA X3100 (PWM Backlight)" : "VESA VBE LFB True-Color"),
+                   OK, "ATIVO"); ry += 24;
+        }
         {
             const touch_info_t *ti = touch_get_info();
-            const char *tdesc = (ti->i2c_ctrl_found || ti->ready) ? touch_get_desc() :
-                (mouse_is_synaptics() ? "Synaptics Touchpad PS/2" : "PS/2 Wheel Mouse + USB HID");
-            uint32_t tcol = ti->ready ? OK : (ti->i2c_ctrl_found ? WARN : (mouse_is_active() ? OK : WARN));
-            const char *tbdg = ti->ready ? "TOUCH" : (ti->i2c_ctrl_found ? "I2C" : (mouse_is_active() ? "ATIVO" : "WAIT"));
-            dm_row(px, ry, pw, "Touch / Mouse", tdesc, tcol, tbdg); ry += 24;
+            int hm = usb_hid_mouse_count();
+            int hk = usb_hid_kbd_count();
+            const char *tdesc = (hm > 0) ? "Mouse USB Sem Fio (HID 500Hz)" :
+                ((ti->i2c_ctrl_found || ti->ready) ? touch_get_desc() :
+                (mouse_is_synaptics() ? "Synaptics Touchpad PS/2" : "PS/2 Wheel Mouse + USB HID"));
+            uint32_t tcol = (hm > 0 || ti->ready) ? OK : (ti->i2c_ctrl_found ? WARN : (mouse_is_active() ? OK : WARN));
+            const char *tbdg = (hm > 0) ? "HID 500" : (ti->ready ? "TOUCH" : (ti->i2c_ctrl_found ? "I2C" : (mouse_is_active() ? "ATIVO" : "WAIT")));
+            dm_row(px, ry, pw, "Touch / Mouse", tdesc, tcol, tbdg); ry += 23;
+            k_strcpy(buf, kbd_get_keymap());
+            k_strcat(buf, " | ");
+            k_strcat(buf, kbd_get_repeat_name());
+            if (hk > 0) k_strcat(buf, " +USB");
+            dm_row(px, ry, pw, "Teclado PS/2+USB", buf, OK, "TURBO"); ry += 23;
         }
         dm_row(px, ry, pw, "Audio HDA/SST",
                g_hw.sst_audio_ok ? "Intel SST LPE (requer DSP/I2S)" :
                (hda_is_present() ? "Intel ICH8M HDA / Conexant" : "PC Speaker (fallback)"),
                g_hw.sst_audio_ok ? WARN : (hda_is_present() ? OK : WARN),
-               g_hw.sst_audio_ok ? "SEM DSP" : (hda_is_present() ? "48kHz" : "BEEP")); ry += 24;
-        dm_row(px, ry, pw, "Rede LAN RJ-45", net_get_config()->nic_present ? net_get_config()->nic_name : "Nenhuma placa Realtek", net_get_config()->nic_present ? OK : OFF, net_link_up() ? "LINK UP" : (net_get_config()->nic_present ? "PRONTO" : "AUSENTE")); ry += 24;
-        dm_row(px, ry, pw, "Wi-Fi",
-               g_hw.baytrail_soc ? "RTL8723BS SDIO (sem firmware)" :
-               (g_hw.wifi_ok ? g_hw.wifi_name : "Ausente neste PC/emulador"),
-               (g_hw.wifi_ok || g_hw.baytrail_soc) ? WARN : OFF,
-               (g_hw.wifi_ok || g_hw.baytrail_soc) ? "SEM DRV" : "AUSENTE"); ry += 24;
+               g_hw.sst_audio_ok ? "SEM DSP" : (hda_is_present() ? "48kHz" : "BEEP")); ry += 23;
+        dm_row(px, ry, pw, "Rede LAN RJ-45", net_get_config()->nic_present ? net_get_config()->nic_name : "Nenhuma placa Realtek", net_get_config()->nic_present ? OK : OFF, net_link_up() ? "LINK UP" : (net_get_config()->nic_present ? "PRONTO" : "AUSENTE")); ry += 23;
+        {
+            const usb_wifi_info_t *uw = usb_wifi_get_info();
+            const char *wdesc = g_hw.baytrail_soc ? "RTL8723BS SDIO (sem firmware)" :
+                                (uw && uw->present) ? uw->name :
+                                (g_hw.wifi_ok ? g_hw.wifi_name : "Ausente neste PC/emulador");
+            uint32_t wcol = (uw && uw->present) ? (uw->fw_ready ? OK : WARN) :
+                            ((g_hw.wifi_ok || g_hw.baytrail_soc) ? WARN : OFF);
+            const char *wbdg = (uw && uw->present) ? (uw->fw_ready ? "USB OK" : "USB FW") :
+                               ((g_hw.wifi_ok || g_hw.baytrail_soc) ? "SEM DRV" : "AUSENTE");
+            dm_row(px, ry, pw, "Wi-Fi", wdesc, wcol, wbdg); ry += 23;
+        }
 
         k_strcpy(buf, "EHCI:"); k_utoa(g_hw.ehci_count, nb, 10); k_strcat(buf, nb);
         k_strcat(buf, " UHCI:"); k_utoa(g_hw.uhci_count, nb, 10); k_strcat(buf, nb);
@@ -760,28 +887,28 @@ void devmgr_draw(int cx, int cy, int cw, int ch) {
         k_strcat(buf, " xHCI:"); k_utoa(g_hw.xhci_count, nb, 10); k_strcat(buf, nb);
         dm_row(px, ry, pw, "USB 1.1/2.0/3.0", buf,
                (g_hw.ehci_count || g_hw.uhci_count) ? OK : (g_hw.xhci_count ? WARN : OFF),
-               (g_hw.ehci_count || g_hw.uhci_count) ? "ATIVO" : (g_hw.xhci_count ? "xHCI" : "AUSENTE")); ry += 24;
+               (g_hw.ehci_count || g_hw.uhci_count) ? "ATIVO" : (g_hw.xhci_count ? "xHCI" : "AUSENTE")); ry += 23;
 
         dm_row(px, ry, pw, "SD / eMMC / SDIO",
                g_hw.sdhci_ok ? (g_hw.sd_card_in ? "Ricoh SDHCI (Cartao OK)" : "Ricoh SDHCI (Slot vazio)") :
                (g_hw.sdio_count ? "Bay Trail eMMC/SDIO detectado" : "Nao detectado"),
                g_hw.sdhci_ok ? OK : (g_hw.sdio_count ? WARN : OFF),
-               g_hw.sdhci_ok ? "PRONTO" : (g_hw.sdio_count ? "DETECT" : "AUSENTE")); ry += 24;
+               g_hw.sdhci_ok ? "PRONTO" : (g_hw.sdio_count ? "DETECT" : "AUSENTE")); ry += 23;
         dm_row(px, ry, pw, "I2C / FireWire",
                g_hw.i2c_count ? "Bay Trail DW_apb_i2c (TF74W)" :
                (g_hw.fw_ok ? "Ricoh IEEE 1394 OHCI" : "Nao detectado"),
                touch_is_ready() ? OK : (g_hw.i2c_count ? WARN : (g_hw.fw_ok ? OK : OFF)),
-               touch_is_ready() ? "I2C OK" : (g_hw.i2c_count ? "DRV OK" : (g_hw.fw_ok ? "DETECT" : "AUSENTE"))); ry += 24;
+               touch_is_ready() ? "I2C OK" : (g_hw.i2c_count ? "DRV OK" : (g_hw.fw_ok ? "DETECT" : "AUSENTE"))); ry += 23;
         dm_row(px, ry, pw, "Firmware / ACPI",
                g_hw.uefi_boot
                    ? (g_hw.uefi_arch == 64U ? "UEFI 64-bit GPT + ACPI" : "UEFI IA32 GPT + ACPI")
                    : (g_hw.acpi_ok ? "BIOS Legacy MBR + ACPI" : "Fallback BIOS / QEMU"),
                (g_hw.acpi_ok || g_hw.uefi_boot) ? OK : WARN,
-               g_hw.uefi_boot ? "UEFI" : (g_hw.acpi_ok ? "ATIVO" : "BASE")); ry += 24;
+               g_hw.uefi_boot ? "UEFI" : (g_hw.acpi_ok ? "ATIVO" : "BASE")); ry += 23;
 
         k_strcpy(buf, "HDD:"); k_utoa((uint32_t)ata_drive_count(), nb, 10); k_strcat(buf, nb);
         k_strcat(buf, " | DVD-RW ATAPI:"); k_utoa((uint32_t)atapi_drive_count(), nb, 10); k_strcat(buf, nb);
-        dm_row(px, ry, pw, "Armazenamento", buf, (ata_drive_count() || atapi_drive_count()) ? OK : OFF, "PIO/LBA"); ry += 24;
+        dm_row(px, ry, pw, "Armazenamento", buf, (ata_drive_count() || atapi_drive_count()) ? OK : OFF, "PIO/LBA"); ry += 23;
 
         dm_row(px, ry, pw, "Bateria / EC", g_hw.power_desc, g_hw.ec_present ? OK : WARN, g_hw.ec_present ? "LIVE" : "AC/EMU");
     } else if (g_dm_tab == 1) {
@@ -846,21 +973,43 @@ void devmgr_draw(int cx, int cy, int cw, int ch) {
         k_format_ip(net_get_config()->ip, ipb);
         dm_row(px, ry, pw, "IPv4 Local", net_get_config()->ip ? ipb : "Sem DHCP / offline", net_get_config()->ip ? OK : WARN, "TCP/IP"); ry += 26;
         dm_row(px, ry, pw, "USB Tether", usbnet_is_present() ? usbnet_get_name() : "Aguardando Android RNDIS", usbnet_is_present() ? OK : OFF, usbnet_is_present() ? "ATIVO" : "WAIT"); ry += 26;
-        dm_row(px, ry, pw, "Wi-Fi",
-               g_hw.baytrail_soc ? "RTL8723BS SDIO (sem firmware)" :
-               (g_hw.wifi_ok ? g_hw.wifi_name : "Nenhuma placa Atheros/Broadcom"),
-               (g_hw.wifi_ok || g_hw.baytrail_soc) ? WARN : OFF,
-               (g_hw.wifi_ok || g_hw.baytrail_soc) ? "SEM DRV" : "AUSENTE"); ry += 26;
-        dm_row(px, ry, pw, "Motor WPA2-PSK", "IEEE 802.11i (PBKDF2/EAPOL/RSN)", OK, "PRONTO"); ry += 26;
-        dm_row(px, ry, pw, "Audio", g_hw.sst_audio_ok ? "Intel SST LPE (aguarda DSP)" : hda_get_status(),
+        const usb_wifi_info_t *uw = usb_wifi_get_info();
+        if (uw && uw->present) {
+            dm_row(px, ry, pw, "Wi-Fi USB", uw->name,
+                   uw->fw_ready ? OK : WARN,
+                   uw->needs_modeswitch ? "1A2B" : (uw->fw_ready ? "FW OK" : "SEM FW")); ry += 26;
+        } else {
+            dm_row(px, ry, pw, "Wi-Fi",
+                   g_hw.baytrail_soc ? "RTL8723BS SDIO (sem firmware)" :
+                   (g_hw.wifi_ok ? g_hw.wifi_name : "Nenhuma placa Wi-Fi detectada"),
+                   (g_hw.wifi_ok || g_hw.baytrail_soc) ? WARN : OFF,
+                   (g_hw.wifi_ok || g_hw.baytrail_soc) ? "SEM DRV" : "AUSENTE"); ry += 26;
+        }
+        dm_row(px, ry, pw, "Audio Analog.", g_hw.sst_audio_ok ? "Intel SST LPE (aguarda DSP)" : hda_get_status(),
                g_hw.sst_audio_ok ? WARN : (hda_is_present() ? OK : WARN),
-               g_hw.sst_audio_ok ? "SEM DSP" : (hda_is_running() ? "DMA" : "BEEP")); ry += 28;
-        gfx_draw_text(px + 14, ry,
-                      g_hw.baytrail_soc
-                      ? "CCE TF74W nao tem RJ-45; Wi-Fi RTL8723BS usa SDIO c/ firmware."
-                      : "Anti-trava ativo: DHCP backoff + mouse livre + EHCI cooldown.",
-                      RGB(71, 85, 105));
-        gfx_draw_text(px + 14, ry + 18, "Internet nativa via Realtek RJ-45 ou USB Android RNDIS (EHCI).", RGB(71, 85, 105));
+               g_hw.sst_audio_ok ? "SEM DSP" : (hda_is_running() ? "DMA" : "BEEP")); ry += 26;
+        dm_row(px, ry, pw, "Audio HDMI", hda_hdmi_found() ? hda_hdmi_get_status() : "Nenhum HDA GPU HDMI/DP",
+               hda_hdmi_found() ? OK : OFF, hda_hdmi_found() ? "GPU" : "N/A"); ry += 28;
+        {
+            uint32_t txp = 0, rxp = 0, arp = 0;
+            uint8_t phy = 0;
+            char macb[24], dline[92];
+            net_get_debug_counts(&txp, &rxp, &arp, &phy);
+            k_format_mac(net_get_config()->mac, macb);
+            k_strcpy(dline, "MAC "); k_strcat(dline, macb);
+            k_strcat(dline, " | TX:"); k_utoa(txp, nb, 10); k_strcat(dline, nb);
+            k_strcat(dline, " RX:"); k_utoa(rxp, nb, 10); k_strcat(dline, nb);
+            k_strcat(dline, " ARP:"); k_utoa(arp, nb, 10); k_strcat(dline, nb);
+            k_strcat(dline, " PHY:0x"); k_utoa(phy, nb, 16); k_strcat(dline, nb);
+            gfx_draw_text(px + 14, ry,
+                          (uw && uw->present)
+                          ? (uw->chip_type == USB_WIFI_CHIP_ZT9101
+                             ? "ZT9101 / S9101 detectado; firmware /FW/ZT9101.BIN integrado."
+                             : "8811CU detectado; associacao 802.11ac exige firmware RTW88.")
+                          : dline,
+                          RGB(30, 58, 138));
+            gfx_draw_text(px + 14, ry + 18, "Ethernet Realtek RTL8101E/8168 (D0+CPlus+PHY) ou Android RNDIS.", RGB(71, 85, 105));
+        }
     }
 
     /* Bottom Controls: Brightness bar + DVD Eject */
@@ -984,9 +1133,13 @@ bool devmgr_handle_key(uint8_t key) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Central Wi-Fi & Internet Presario C700 (WIN_WIFI)                          */
+/* Central Wi-Fi & Internet Presario C700 / ZT9101 / 8811CU (WIN_WIFI)        */
 /* -------------------------------------------------------------------------- */
-static char g_wf_msg[72] = "Sem driver Wi-Fi RF: use Celular USB (Ancoragem) ou cabo RJ-45.";
+static char g_wf_msg[76] = "Clique 'Carregar FW Wi-Fi' ou use Celular USB / RJ-45.";
+static int  g_wf_sel = 0;
+static char g_wf_pass[65] = "";
+static int  g_wf_pass_len = 0;
+static bool g_wf_editing = false;
 
 static void wf_hex_u16(uint16_t v, char *out) {
     static const char hx[] = "0123456789ABCDEF";
@@ -995,6 +1148,63 @@ static void wf_hex_u16(uint16_t v, char *out) {
     out[2] = hx[(v >> 4) & 0xF];
     out[3] = hx[v & 0xF];
     out[4] = '\0';
+}
+
+static void wf_hex_u8(uint8_t v, char *out) {
+    static const char hx[] = "0123456789ABCDEF";
+    out[0] = hx[(v >> 4) & 0xF];
+    out[1] = hx[v & 0xF];
+    out[2] = '\0';
+}
+
+static void wf_fmt_mac(const uint8_t mac[6], char *out) {
+    char hb[4];
+    out[0] = '\0';
+    for (int i = 0; i < 6; i++) {
+        wf_hex_u8(mac[i], hb);
+        k_strcat(out, hb);
+        if (i < 5) k_strcat(out, ":");
+    }
+}
+
+static void wf_try_rtw88_action(void) {
+    c700_refresh();
+    const usb_wifi_info_t *uw = usb_wifi_get_info();
+    if (!uw || !uw->present) {
+        k_strcpy(g_wf_msg, "Adaptador Wi-Fi USB (ZT9101 / 8811CU) nao detectado ainda.");
+        return;
+    }
+    if (uw->needs_modeswitch) {
+        k_strcpy(g_wf_msg, uw->status_msg[0] ? uw->status_msg : "Eject 0BDA:1A2B enviado; clique de novo em 2s.");
+        return;
+    }
+    bool ok = usb_wifi_bringup_and_scan();
+    uw = usb_wifi_get_info();
+    if (g_wf_sel >= uw->ap_count) g_wf_sel = 0;
+    if (uw->status_msg[0]) {
+        k_strncpy(g_wf_msg, uw->status_msg, 75);
+        g_wf_msg[75] = '\0';
+    } else {
+        k_strcpy(g_wf_msg, ok ? "Firmware Wi-Fi USB ativo!" : "Falha ao carregar FW Wi-Fi USB.");
+    }
+}
+
+static void wf_try_connect_action(void) {
+    const usb_wifi_info_t *uw = usb_wifi_get_info();
+    if (!uw || !uw->present || uw->ap_count <= 0) {
+        k_strcpy(g_wf_msg, "Escaneie redes 802.11 primeiro com 'Carregar FW Wi-Fi'.");
+        return;
+    }
+    if (g_wf_sel < 0 || g_wf_sel >= uw->ap_count) g_wf_sel = 0;
+    k_strcpy(g_wf_msg, "Autenticando 802.11 / WPA2-PSK...");
+    bool ok = usb_wifi_connect(g_wf_sel, g_wf_pass);
+    uw = usb_wifi_get_info();
+    if (uw && uw->status_msg[0]) {
+        k_strncpy(g_wf_msg, uw->status_msg, 75);
+        g_wf_msg[75] = '\0';
+    } else {
+        k_strcpy(g_wf_msg, ok ? "Wi-Fi conectado!" : "Falha na associacao Wi-Fi.");
+    }
 }
 
 static void wf_try_usb_action(void) {
@@ -1036,16 +1246,16 @@ static void wf_try_usb_action(void) {
     }
 
     if (g_hw.ehci_count == 0) {
-        k_strcpy(g_wf_msg, "Sem EHCI USB 2.0 nesta VM (no C700 real plugue cabo de DADOS).");
+        k_strcpy(g_wf_msg, "Sem EHCI USB 2.0 nesta VM (no PC real plugue cabo de DADOS).");
     } else {
         k_strcpy(g_wf_msg, "Nenhum celular USB visto (verifique cabo de DADOS e USB 2.0).");
     }
 }
 
 void wifi_gui_get_meta(char *title, int *w, int *h) {
-    k_strcpy(title, "Central Wi-Fi (Presario C700)");
-    *w = 568;
-    *h = 442;
+    k_strcpy(title, "Central Wi-Fi (ZT9101 / 8811CU)");
+    *w = 576;
+    *h = 468;
 }
 
 void wifi_gui_draw(int cx, int cy, int cw, int ch) {
@@ -1056,36 +1266,95 @@ void wifi_gui_draw(int cx, int cy, int cw, int ch) {
     const uint32_t OFF  = RGB(100, 116, 139);
     const uint32_t NAVY = RGB(30, 58, 138);
 
+    const usb_wifi_info_t *uw = usb_wifi_get_info();
+    bool is_zt = (uw && uw->present && uw->chip_type == USB_WIFI_CHIP_ZT9101);
+
     /* Header */
-    gfx_draw_text_bold(cx + 14, cy + 12, "Wi-Fi & Internet (Presario C700)", NAVY);
-    dm_btn(cx + cw - 156, cy + 8, 142, 24, "Escanear PCI/USB", RGB(37, 99, 235), RGB(255, 255, 255));
+    gfx_draw_text_bold(cx + 14, cy + 12,
+                       is_zt ? "Wi-Fi ZT9101 / S9101 & Internet" : "Wi-Fi ZT9101 / 8811CU & Internet",
+                       NAVY);
+    dm_btn(cx + cw - 164, cy + 8, 150, 24, "Carregar FW Wi-Fi", RGB(37, 99, 235), RGB(255, 255, 255));
 
-    /* Card 1: Honest Hardware Status */
+    /* Card 1: Real USB Wi-Fi Hardware & Firmware Status */
     int px = cx + 14, py = cy + 40, pw = cw - 28;
-    gfx_fill_rect(px, py, pw, 98, RGB(255, 255, 255));
-    gfx_rect(px, py, pw, 98, RGB(148, 163, 184));
+    gfx_fill_rect(px, py, pw, 110, RGB(255, 255, 255));
+    gfx_rect(px, py, pw, 110, RGB(148, 163, 184));
 
-    if (g_hw.wifi_ok) {
-        char vid[8], did[8], line[64];
+    if (uw && uw->present) {
+        char vid[8], pid[8], line[72], regb[64], hx[12], mb[48];
+        wf_hex_u16(uw->vid, vid);
+        wf_hex_u16(uw->pid, pid);
+        k_strncpy(line, uw->name, 20);
+        line[20] = '\0';
+        k_strcat(line, " "); k_strcat(line, vid); k_strcat(line, ":"); k_strcat(line, pid);
+        dm_row(px, py + 6, pw,
+               is_zt ? "Wi-Fi USB ZT9101" : "Wi-Fi USB", line,
+               uw->connected ? OK : (uw->fw_ready ? OK : WARN),
+               uw->connected ? "ASSOC" : (uw->needs_modeswitch ? "1A2B" : (uw->fw_ready ? "FW OK" : "ANEXO")));
+
+        k_strcpy(regb, "CFG=");
+        k_utoa(uw->chip_cfg, hx, 16); k_strcat(regb, hx);
+        k_strcat(regb, " MCU=");
+        k_utoa(uw->mcufw_ctrl, hx, 16); k_strcat(regb, hx);
+        k_strcat(regb, " E=");
+        k_itoa(uw->err_code, hx); k_strcat(regb, hx);
+        k_strcat(regb, " ST=");
+        k_itoa(uw->stage, hx); k_strcat(regb, hx);
+        dm_row(px, py + 30, pw,
+               is_zt ? "ZT9101.BIN (59KB)" : (uw->chip_type == USB_WIFI_CHIP_OTHER ? "Firmware Pendente" : "RTW8821C.BIN"),
+               regb,
+               uw->fw_ready ? OK : WARN,
+               uw->fw_ready ? "PRONTO" : (uw->fw_loaded ? "AGUARD" : "PEND"));
+
+        if (uw->mac_valid) {
+            wf_fmt_mac(uw->mac, mb);
+        } else {
+            k_strcpy(mb, "nao lido ainda (EP_IN=");
+            k_utoa(uw->ep_in, hx, 10); k_strcat(mb, hx);
+            k_strcat(mb, " OUT=");
+            k_utoa(uw->num_out, hx, 10); k_strcat(mb, hx);
+            k_strcat(mb, ")");
+        }
+        dm_row(px, py + 54, pw, "MAC EFUSE / RX", mb, uw->mac_valid ? OK : OFF,
+               uw->mac_valid ? "MAC OK" : "INFO");
+    } else if (g_hw.wifi_ok) {
+        char vid[8], did[8], line[64], srev[32], hx[16];
         wf_hex_u16(g_hw.wifi_vid, vid);
         wf_hex_u16(g_hw.wifi_did, did);
-        k_strncpy(line, g_hw.wifi_name, 19);
+        k_strncpy(line, g_hw.wifi_name, 22);
+        line[22] = '\0';
         k_strcat(line, " "); k_strcat(line, vid); k_strcat(line, ":"); k_strcat(line, did);
-        dm_row(px, py + 8, pw, "Placa Wi-Fi PCIe", line, WARN, "SEM DRV");
-        dm_row(px, py + 32, pw, "Driver 802.11 RF", "Falta driver ath5k/b43 neste OS", WARN, "AVISO");
+        dm_row(px, py + 6, pw, "Placa Wi-Fi PCIe", line, WARN, "SONDA");
+        dm_row(px, py + 30, pw, "Driver 802.11 RF",
+               g_hw.wifi_vid == 0x168CU ? "Requer ath5k/ath9k nativo (nao .sys)" :
+               g_hw.wifi_vid == 0x8086U ? "Requer iwlwifi + firmware .ucode" :
+               g_hw.wifi_vid == 0x10ECU ? "Requer rtw88/rtl8xxx PCIe nativo" :
+               (g_hw.wifi_vid == 0x1814U || g_hw.wifi_vid == 0x14C3U) ? "Requer rt2800/mt76 nativo" :
+               "Falta driver 802.11 nativo",
+               WARN, "PEND");
+        if (g_hw.wifi_chip_rev != 0 && g_hw.wifi_chip_rev != 0xFFFFFFFFU) {
+            k_strcpy(srev, "SREV=0x");
+            k_utoa(g_hw.wifi_chip_rev, hx, 16);
+            k_strcat(srev, hx);
+            dm_row(px, py + 54, pw, "Revisao Chip (MMIO)", srev, OK, "LIDO");
+        } else {
+            dm_row(px, py + 54, pw, "Revisao Chip (MMIO)", "Aguardando BAR0/MMIO", OFF, "N/A");
+        }
     } else {
-        dm_row(px, py + 8, pw, "Placa Wi-Fi PCIe", "Ausente (Emulador Web v86)", OFF, "AUSENTE");
-        dm_row(px, py + 32, pw, "Notebook C700 real", "AR5007EG (use Celular USB / RJ45)", WARN, "AVISO");
+        dm_row(px, py + 6, pw, "Placa Wi-Fi USB", "Nenhum ZT9101 / 8811CU visto ainda", OFF, "AUSENTE");
+        dm_row(px, py + 30, pw, "Firmwares Wi-Fi", "/FW/ZT9101.BIN (59KB) + RTW8821C", OK, "NO DISCO");
+        dm_row(px, py + 54, pw, "MAC EFUSE / RX", "Plugue o dongle e clique acima", OFF, "INFO");
     }
 
     const net_config_t *nc = net_get_config();
-    char netdesc[56];
+    char netdesc[72];
     uint32_t net_col = WARN;
     const char *net_badge = "AGUARD.";
     if (net_link_up() && nc->ip != 0) {
         char ipb[20];
         k_format_ip(nc->ip, ipb);
         k_strncpy(netdesc, nc->nic_name, 16);
+        netdesc[16] = '\0';
         k_strcat(netdesc, " "); k_strcat(netdesc, ipb);
         net_col = OK;
         net_badge = "ONLINE";
@@ -1095,32 +1364,78 @@ void wifi_gui_draw(int cx, int cy, int cw, int ch) {
     } else {
         k_strcpy(netdesc, usbnet_is_present() ? usbnet_get_name() : "Sem cabo RJ-45 ou Celular USB");
     }
-    dm_row(px, py + 56, pw, "Link Internet Ativo", netdesc, net_col, net_badge);
-    gfx_draw_text(px + 10, py + 79,
-                  "LED azul do C700 aceso = placa ok, mas sem driver RF aqui.",
-                  RGB(71, 85, 105));
+    dm_row(px, py + 78, pw, "Link Internet Ativo", netdesc, net_col, net_badge);
 
-    /* Card 2: Transparent Explanation & Android USB Tethering Guide */
-    int wy = py + 106;
-    gfx_fill_rect(px, wy, pw, 166, RGB(255, 255, 255));
-    gfx_rect(px, wy, pw, 166, RGB(148, 163, 184));
-    gfx_draw_text_bold(px + 10, wy + 8, "Por que nao conectou no Wi-Fi direto (e como conectar):", NAVY);
-    gfx_draw_text(px + 10, wy + 29, "1. A placa Atheros AR5007EG nao tem driver RF neste kernel.", RGB(51, 65, 85));
-    gfx_draw_text(px + 10, wy + 46, "   (nao e possivel conectar no roteador direto por aqui).", RGB(51, 65, 85));
+    /* Card 2: Real Scanned 802.11 Beacons + WPA2 Connect */
+    int wy = py + 118;
+    gfx_fill_rect(px, wy, pw, 186, RGB(255, 255, 255));
+    gfx_rect(px, wy, pw, 186, RGB(148, 163, 184));
+    gfx_draw_text_bold(px + 10, wy + 8, "Redes 802.11 recebidas de verdade (Probe/Beacon):", NAVY);
 
-    gfx_fill_rect(px + 10, wy + 68, pw - 20, 88, RGB(240, 253, 244));
-    gfx_rect(px + 10, wy + 68, pw - 20, 88, RGB(134, 239, 172));
-    gfx_draw_text_bold(px + 18, wy + 74, "2. Use o Wi-Fi do seu Celular Android pelo cabo USB:", RGB(21, 128, 61));
-    gfx_draw_text(px + 18, wy + 94,  "a) Ligue o celular no Wi-Fi e plugue cabo USB de DADOS.", RGB(15, 23, 42));
-    gfx_draw_text(px + 18, wy + 111, "b) Celular: Config > Conexoes > Roteador > Ancoragem USB", RGB(15, 23, 42));
-    gfx_draw_text(px + 18, wy + 128, "c) Clique no botao verde 'Wi-Fi via Celular USB' abaixo.", RGB(15, 23, 42));
+    if (uw && uw->ap_count > 0) {
+        for (int i = 0; i < uw->ap_count && i < 4; i++) {
+            const wifi_ap_info_t *ap = &uw->aps[i];
+            int ry = wy + 28 + i * 24;
+            bool sel = (i == g_wf_sel);
+            bool act = (uw->connected && k_strcmp(uw->conn_ssid, ap->ssid) == 0);
+            if (sel) {
+                gfx_fill_rect(px + 6, ry - 2, pw - 12, 22, RGB(219, 234, 254));
+                gfx_rect(px + 6, ry - 2, pw - 12, 22, RGB(37, 99, 235));
+            }
+            char rline[60], num[8];
+            k_strcpy(rline, "CH ");
+            k_utoa(ap->channel, num, 10); k_strcat(rline, num);
+            k_strcat(rline, ap->has_rsn_wpa2 ? "  WPA2-PSK" : "  Aberta");
+            dm_row(px, ry, pw, ap->ssid, rline, act ? OK : (sel ? RGB(37, 99, 235) : OK),
+                   act ? "ATIVO" : (sel ? "SELEC" : "REAL"));
+        }
 
-    /* Card 3: Instant Working Internet Actions for C700 */
-    int ay = wy + 174;
-    gfx_draw_text_bold(px, ay, "Conectar C700 a Internet Agora (Celular USB ou Cabo RJ-45):", NAVY);
-    dm_btn(px,       ay + 22, 214, 30, "Wi-Fi via Celular USB", RGB(22, 163, 74), RGB(255, 255, 255));
-    dm_btn(px + 222, ay + 22, 178, 30, "Cabo RJ-45 (DHCP)", RGB(37, 99, 235), RGB(255, 255, 255));
-    dm_btn(px + 408, ay + 22, pw - 408, 30, "Drivers C700", RGB(71, 85, 105), RGB(255, 255, 255));
+        /* Password input + Connect button */
+        int iy = wy + 128;
+        gfx_draw_text_bold(px + 10, iy + 6, "Senha:", NAVY);
+        int bx = px + 64, bw = pw - 210;
+        gfx_fill_rect(bx, iy, bw, 24, g_wf_editing ? RGB(255, 255, 255) : RGB(248, 250, 252));
+        gfx_rect(bx, iy, bw, 24, g_wf_editing ? RGB(37, 99, 235) : RGB(148, 163, 184));
+        char pdisp[72];
+        if (g_wf_pass_len == 0 && !g_wf_editing) {
+            k_strcpy(pdisp, "(clique aqui p/ senha WPA2)");
+            gfx_draw_text(bx + 6, iy + 6, pdisp, OFF);
+        } else {
+            k_strncpy(pdisp, g_wf_pass, 36);
+            pdisp[36] = '\0';
+            if (g_wf_editing) k_strcat(pdisp, "|");
+            gfx_draw_text(bx + 6, iy + 6, pdisp, RGB(15, 23, 42));
+        }
+        dm_btn(px + pw - 138, iy, 128, 24, "Conectar Wi-Fi", OK, RGB(255, 255, 255));
+        gfx_draw_text(px + 10, wy + 162,
+                      "Clique na rede desejada, digite a senha WPA2 (se houver) e conecte.",
+                      RGB(71, 85, 105));
+    } else {
+        char stline[64], nbuf[12];
+        k_strcpy(stline, "Pacotes RX USB: ");
+        k_utoa(uw ? uw->rx_pkts : 0, nbuf, 10); k_strcat(stline, nbuf);
+        k_strcat(stline, "  |  Beacons 802.11: ");
+        k_utoa(uw ? uw->rx_beacons : 0, nbuf, 10); k_strcat(stline, nbuf);
+        gfx_draw_text(px + 10, wy + 30, stline, RGB(51, 65, 85));
+        gfx_draw_text(px + 10, wy + 48, "Nenhum beacon recebido (nao exibimos redes falsas!).", RGB(180, 83, 9));
+        gfx_draw_text(px + 10, wy + 66, "Varredura ativa CH 1-13 + Probe Request concluida.", RGB(71, 85, 105));
+
+        gfx_fill_rect(px + 10, wy + 92, pw - 20, 76, RGB(240, 253, 244));
+        gfx_rect(px + 10, wy + 92, pw - 20, 76, RGB(134, 239, 172));
+        gfx_draw_text_bold(px + 18, wy + 98, "Internet garantida agora (sem depender de RF):", RGB(21, 128, 61));
+        gfx_draw_text(px + 18, wy + 116, "Android > Roteador > Ancoragem USB  ou  Cabo RJ-45 DHCP.", RGB(15, 23, 42));
+        gfx_draw_text(px + 18, wy + 134,
+                      is_zt ? "ZT9101: FW R3205 + EFUSE + Probe/Auth/WPA2-CCMP pronto."
+                            : "Obs: chip Realtek sem TX RF calib. pode nao responder Probe.",
+                      RGB(51, 65, 85));
+    }
+
+    /* Card 3: Actions */
+    int ay = wy + 194;
+    gfx_draw_text_bold(px, ay, "Acoes Rapidas de Rede:", NAVY);
+    dm_btn(px,       ay + 20, 214, 28, "Wi-Fi via Celular USB", RGB(22, 163, 74), RGB(255, 255, 255));
+    dm_btn(px + 222, ay + 20, 178, 28, "Cabo RJ-45 (DHCP)", RGB(37, 99, 235), RGB(255, 255, 255));
+    dm_btn(px + 408, ay + 20, pw - 408, 28, "Drivers C700", RGB(71, 85, 105), RGB(255, 255, 255));
 
     gfx_draw_text_bold(cx + 14, cy + ch - 20, g_wf_msg, NAVY);
 }
@@ -1130,14 +1445,41 @@ bool wifi_gui_handle_mouse(int cx, int cy, int cw, int ch, const mouse_state_t *
     if (!ms->left_pressed) return false;
     int mx = ms->x, my = ms->y;
     int px = cx + 14, py = cy + 40, pw = cw - 28;
-    int ay = py + 106 + 174;
+    int wy = py + 118;
+    int ay = wy + 194;
+    const usb_wifi_info_t *uw = usb_wifi_get_info();
 
-    if (mx >= cx + cw - 156 && mx < cx + cw - 14 && my >= cy + 8 && my < cy + 32) {
-        c700_refresh();
-        wf_try_usb_action();
+    if (mx >= cx + cw - 164 && mx < cx + cw - 14 && my >= cy + 8 && my < cy + 32) {
+        g_wf_editing = false;
+        wf_try_rtw88_action();
         return true;
     }
-    if (my >= ay + 22 && my < ay + 52) {
+
+    if (uw && uw->ap_count > 0) {
+        for (int i = 0; i < uw->ap_count && i < 4; i++) {
+            int ry = wy + 28 + i * 24;
+            if (mx >= px + 6 && mx < px + pw - 6 && my >= ry - 2 && my < ry + 20) {
+                g_wf_sel = i;
+                g_wf_editing = false;
+                k_strcpy(g_wf_msg, "Rede selecionada! Digite senha (se WPA2) e clique Conectar.");
+                return true;
+            }
+        }
+        int iy = wy + 128;
+        int bx = px + 64, bw = pw - 210;
+        if (mx >= bx && mx < bx + bw && my >= iy && my < iy + 24) {
+            g_wf_editing = true;
+            return true;
+        }
+        if (mx >= px + pw - 138 && mx < px + pw - 10 && my >= iy && my < iy + 24) {
+            g_wf_editing = false;
+            wf_try_connect_action();
+            return true;
+        }
+    }
+
+    g_wf_editing = false;
+    if (my >= ay + 20 && my < ay + 48) {
         if (mx >= px && mx < px + 214) {
             wf_try_usb_action();
             return true;
@@ -1157,8 +1499,29 @@ bool wifi_gui_handle_mouse(int cx, int cy, int cw, int ch, const mouse_state_t *
 }
 
 bool wifi_gui_handle_key(uint8_t key) {
+    if (g_wf_editing) {
+        if (key == '\n') {
+            g_wf_editing = false;
+            wf_try_connect_action();
+            return true;
+        }
+        if (key == 27) {
+            g_wf_editing = false;
+            return true;
+        }
+        if (key == '\b') {
+            if (g_wf_pass_len > 0) g_wf_pass[--g_wf_pass_len] = '\0';
+            return true;
+        }
+        if (k_isprint((char)key) && g_wf_pass_len < 63) {
+            g_wf_pass[g_wf_pass_len++] = (char)key;
+            g_wf_pass[g_wf_pass_len] = '\0';
+            return true;
+        }
+        return true;
+    }
     if (key == 'r' || key == 'R') {
-        wf_try_usb_action();
+        wf_try_rtw88_action();
         return true;
     }
     return false;

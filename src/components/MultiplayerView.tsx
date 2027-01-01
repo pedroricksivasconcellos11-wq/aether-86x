@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUp,
   CircleDot,
+  Cloud,
   Copy,
   Gamepad2,
   Grid3X3,
@@ -18,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { MpClientView, MpGameId, MpRoomSummary } from '../utils/multiplayerEngine';
+import { FirebaseMultiplayerPanel } from './FirebaseMultiplayerPanel';
 
 interface GameMeta {
   id: MpGameId;
@@ -66,6 +68,7 @@ function GameIcon({ id, className }: { id: MpGameId; className?: string }) {
 }
 
 export function MultiplayerView() {
+  const [mpMode, setMpMode] = useState<'firebase' | 'ws'>('ws');
   const [wsConnected, setWsConnected] = useState(false);
   const [rooms, setRooms] = useState<MpRoomSummary[]>([]);
   const [selectedGame, setSelectedGame] = useState<MpGameId>('battleship');
@@ -321,28 +324,55 @@ export function MultiplayerView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 text-xs">
-          <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[#1e2633] bg-[#111622] text-[#cbd5e1]">
-            <span
-              className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-[#22c55e]' : 'bg-[#f59e0b]'}`}
-            />
-            {wsConnected ? 'WebSocket Ao Vivo' : 'Reconectando...'}
-          </span>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex rounded-lg border border-[#1e2633] bg-[#0b0e14] p-0.5">
+            <button
+              type="button"
+              onClick={() => setMpMode('ws')}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                mpMode === 'ws' ? 'bg-[#2563eb] text-white' : 'text-[#94a3b8] hover:text-[#e6edf3]'
+              }`}
+            >
+              WebSocket / OS
+            </button>
+            <button
+              type="button"
+              onClick={() => setMpMode('firebase')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                mpMode === 'firebase' ? 'bg-[#2563eb] text-white' : 'text-[#94a3b8] hover:text-[#e6edf3]'
+              }`}
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              Firebase Cloud
+            </button>
+          </div>
+          {mpMode === 'ws' && (
+            <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[#1e2633] bg-[#111622] text-[#cbd5e1]">
+              <span
+                className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-[#22c55e]' : 'bg-[#f59e0b]'}`}
+              />
+              {wsConnected ? 'WebSocket Ao Vivo' : 'Reconectando...'}
+            </span>
+          )}
         </div>
       </div>
 
-      {errorMsg && (
-        <div className="px-4 py-2.5 rounded-lg border border-[#7f1d1d]/70 bg-[#450a0a]/50 text-sm text-[#fca5a5] flex items-center justify-between">
-          <span>{errorMsg}</span>
-          <button
-            type="button"
-            onClick={() => setErrorMsg(null)}
-            className="text-xs underline cursor-pointer"
-          >
-            Dispensar
-          </button>
-        </div>
-      )}
+      {mpMode === 'firebase' ? (
+        <FirebaseMultiplayerPanel />
+      ) : (
+        <>
+          {errorMsg && (
+            <div className="px-4 py-2.5 rounded-lg border border-[#7f1d1d]/70 bg-[#450a0a]/50 text-sm text-[#fca5a5] flex items-center justify-between">
+              <span>{errorMsg}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMsg(null)}
+                className="text-xs underline cursor-pointer"
+              >
+                Dispensar
+              </button>
+            </div>
+          )}
 
       {/* Lobby View */}
       {!view && (
@@ -783,6 +813,8 @@ export function MultiplayerView() {
             </form>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

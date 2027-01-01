@@ -11,6 +11,7 @@
 #include "pci.h"
 #include "power.h"
 #include "net.h"
+#include "usb_net.h"
 #include "ramfs.h"
 #include "editor.h"
 #include "apps.h"
@@ -423,6 +424,7 @@ void desktop_run(void) {
     bool dirty = true;
 
     for (;;) {
+        usb_hid_poll();
         net_poll();
 
         uint32_t now_ms = timer_get_ms();

@@ -66,7 +66,7 @@ _start:
 /* Boot-time BIOS APKG bundle loader (copied & executed at 0x00009000)        */
 /* Reads LBA 800+ if magic == "APKG" into 0x00880000 (max 512 KB)             */
 /* -------------------------------------------------------------------------- */
-.set APKG_BOOT_LBA_NUM, 800
+.set APKG_BOOT_LBA_NUM, 1600
 .set APKG_BOOT_DST,     0x00880000
 #define AADDR(sym) (TRAMP_BASE + ((sym) - apkg_boot_start))
 
@@ -293,7 +293,7 @@ apkg_boot_end:
 .set TRAMP_BASE,   0x00009000
 .set BOUNCE_BUF,   0x0000A000
 .set CFG_BUF,      0x00008800
-.set KERNEL_ADDR,  0x00010000
+.set KERNEL_ADDR,  0x00A00000
 .set BOOT_DRIVE_P, 0x000004F8
 .set OTA_STATUS_P, 0x000004F9
 .set RM_STACK,     0x00007BE0
@@ -369,9 +369,9 @@ ota_trampoline_start:
     movl (TADDR(t_total_len)), %eax
     addl $511, %eax
     shrl $9, %eax
-    cmpl $768, %eax
+    cmpl $1536, %eax
     jbe .t_secs_ok
-    movl $768, %eax
+    movl $1536, %eax
 .t_secs_ok:
     movl %eax, (TADDR(t_total_secs))
 
@@ -531,7 +531,7 @@ ota_trampoline_start:
     movw $BOUNCE_BUF, (TADDR(t_dap_off))
     movw $0, (TADDR(t_dap_seg))
     movl (TADDR(t_cur_sec)), %eax
-    addl $800, %eax
+    addl $1600, %eax
     movl %eax, (TADDR(t_dap_lba))
     movb $0x43, (TADDR(t_int13_ah))
     movl $TADDR(.t_after_apkg_chunk), (TADDR(t_ret_pm32))
@@ -548,7 +548,7 @@ ota_trampoline_start:
     movw $1, (TADDR(t_dap_cnt))
     movw $BOUNCE_BUF, (TADDR(t_dap_off))
     movw $0, (TADDR(t_dap_seg))
-    movl $800, (TADDR(t_dap_lba))
+    movl $1600, (TADDR(t_dap_lba))
     movb $0x42, (TADDR(t_int13_ah))
     movl $TADDR(.t_after_verify_apkg), (TADDR(t_ret_pm32))
     jmp .t_do_int13
@@ -577,7 +577,7 @@ ota_trampoline_start:
     movw $1, (TADDR(t_dap_cnt))
     movw $CFG_BUF, (TADDR(t_dap_off))
     movw $0, (TADDR(t_dap_seg))
-    movl $1910, (TADDR(t_dap_lba))
+    movl $2710, (TADDR(t_dap_lba))
     movb $0x43, (TADDR(t_int13_ah))
     movl $TADDR(.t_verify_lba1), (TADDR(t_ret_pm32))
     jmp .t_do_int13

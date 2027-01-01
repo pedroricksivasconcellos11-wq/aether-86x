@@ -30,12 +30,12 @@ static bool is_uefi_boot(void) {
     return (*(volatile uint8_t *)drv_addr == 0xFEU);
 }
 
-#define OTA_STAGING_ADDR      0x00100000U
+#define OTA_STAGING_ADDR      0x00C00000U
 #define OTA_APKG_STAGING_ADDR 0x00180000U
 #define OTA_TRAMP_ADDR        0x00009000U
 #define OTA_CFG_SECTOR_P      0x00008800U
 #define OTA_STATUS_P          0x000004F9U
-#define OTA_MAX_KERNEL        393216U
+#define OTA_MAX_KERNEL        786432U
 #define OTA_MAX_APKG          524288U
 
 extern uint8_t ota_trampoline_start;

@@ -75,6 +75,24 @@ typedef struct {
     void (*stop)(void);
 } wifi_radio_ops_t;
 
+/* AES-128-CCMP (IEEE 802.11i) & 802.11 frame helpers */
+size_t wpa2_build_eapol_m4(const wpa2_ptk_t *ptk, uint64_t replay_counter,
+                           uint8_t *out_frame, size_t out_cap);
+size_t wifi_build_probe_req(const uint8_t src_mac[6], const char *ssid,
+                            uint8_t *out_frame, size_t out_cap);
+size_t wifi_build_auth_req(const uint8_t src_mac[6], const uint8_t bssid[6],
+                           uint16_t seq, uint8_t *out_frame, size_t out_cap);
+size_t wifi_build_assoc_req(const uint8_t src_mac[6], const uint8_t bssid[6],
+                            const char *ssid, bool wpa2_rsn, uint16_t seq,
+                            uint8_t *out_frame, size_t out_cap);
+size_t wifi_eth_to_80211(const uint8_t src_mac[6], const uint8_t bssid[6],
+                         const uint8_t *eth_frame, size_t eth_len,
+                         const uint8_t *tk, uint64_t pn, uint16_t seq,
+                         uint8_t *out_80211, size_t out_cap);
+size_t wifi_80211_to_eth(const uint8_t *frm, size_t frm_len,
+                         const uint8_t *tk,
+                         uint8_t *out_eth, size_t out_cap);
+
 void wifi_wpa2_print_selftest(void);
 
 #endif

@@ -12,7 +12,7 @@
 #include "io.h"
 #include "string.h"
 
-#define KHEAP_BASE_PHYS  0x00A00000U
+#define KHEAP_BASE_PHYS  0x00D00000U
 #define KHEAP_MAGIC      0xAE74E801U
 #define KHEAP_ALIGN      16U
 
@@ -39,9 +39,12 @@ bool kheap_init(uint32_t usable_ram_kb) {
     uint32_t heap_bytes = 2U * 1024U * 1024U;
     if (contig_mb >= 512U)            heap_bytes = 192U * 1024U * 1024U;
     else if (contig_mb >= 256U)       heap_bytes = 128U * 1024U * 1024U;
-    else if (contig_mb >= 120U)       heap_bytes = 64U * 1024U * 1024U;
-    else if (usable_ram_kb >= 65536U) heap_bytes = 16U * 1024U * 1024U;
-    else if (usable_ram_kb >= 32768U) heap_bytes = 8U * 1024U * 1024U;
+    else if (contig_mb >= 112U)       heap_bytes = 64U * 1024U * 1024U;
+    else if (contig_mb >= 80U)        heap_bytes = 48U * 1024U * 1024U;
+    else if (contig_mb >= 56U)        heap_bytes = 32U * 1024U * 1024U;
+    else if (contig_mb >= 40U)        heap_bytes = 24U * 1024U * 1024U;
+    else if (usable_ram_kb >= 65536U) heap_bytes = 24U * 1024U * 1024U;
+    else if (usable_ram_kb >= 32768U) heap_bytes = 12U * 1024U * 1024U;
     else if (usable_ram_kb >= 16384U) heap_bytes = 4U * 1024U * 1024U;
 
     uint32_t irq = irq_save();

@@ -468,6 +468,15 @@ bool minicraft_handle_key(uint8_t k) {
     if (k == 'f' || k == 'F') { mc_cast_staff(); return true; }
     if (k == 'b' || k == 'B') { mc_spawn_boss((g_boss_type + 1) % 3); return true; }
     if (k == 'n' || k == 'N') { mc_generate_world(); mc_toast("Novo mundo 5 biomas gerado!"); return true; }
+    if (k == 'l' || k == 'L') {
+#ifdef AEX_APP
+        bool locked = (mouse_is_pointer_lock && mouse_is_pointer_lock());
+        if (mouse_set_pointer_lock) mouse_set_pointer_lock(!locked, 512, 360);
+        if (gfx_set_cursor_hidden) gfx_set_cursor_hidden(!locked);
+        mc_toast(!locked ? "Pointer Lock ATIVO! [L] solta" : "Pointer Lock liberado [L]");
+#endif
+        return true;
+    }
     if (k >= '1' && k <= '9') { g_slot = (int)(k - '1'); return true; }
     return false;
 }
@@ -511,13 +520,27 @@ bool minicraft_handle_mouse(int x, int y, int w, int h, const mouse_state_t *ms)
             return true;
         }
         if (ms->left_pressed) {
+#ifdef AEX_APP
+            if (mouse_set_pointer_lock && (!mouse_is_pointer_lock || !mouse_is_pointer_lock())) {
+                mouse_set_pointer_lock(true, vx + vw / 2, vy + vh / 2);
+                if (gfx_set_cursor_hidden) gfx_set_cursor_hidden(true);
+            }
+#endif
             g_drag_look = true;
             g_drag_lx = ms->x;
             g_drag_ly = ms->y;
             mc_break_action();
             return true;
         }
-        if (ms->left_down && g_drag_look) {
+        if (ms->locked) {
+            if (ms->dx != 0 || ms->dy != 0) {
+                g_yaw = (g_yaw + ms->dx / 2) & 255;
+                g_pitch += ms->dy / 3;
+                if (g_pitch < -24) g_pitch = -24;
+                if (g_pitch > 24) g_pitch = 24;
+                return true;
+            }
+        } else if (ms->left_down && g_drag_look) {
             int dx = ms->x - g_drag_lx;
             int dy = ms->y - g_drag_ly;
             if (dx != 0 || dy != 0) {
@@ -550,6 +573,11 @@ void minicraft_draw(int x, int y, int w, int h) {
     k_strcat(hud, " Blk:"); k_itoa(g_broken, tmp); k_strcat(hud, tmp);
     gfx_draw_text_bold(x + 8, y + 6, hud, RGB(250, 204, 21));
 
+#ifdef AEX_APP
+    bool locked = (mouse_is_pointer_lock && mouse_is_pointer_lock());
+    gfx_fill_rect(x + w - 344, y + 3, 84, 20, locked ? RGB(22, 163, 74) : RGB(51, 65, 85));
+    gfx_draw_text(x + w - 338, y + 6, locked ? "Lock:ON L" : "Lock [L]", RGB(255, 255, 255));
+#endif
     gfx_fill_rect(x + w - 252, y + 3, 76, 20, RGB(14, 116, 144));
     gfx_draw_text(x + w - 242, y + 6, "Cajado", RGB(255, 255, 255));
     gfx_fill_rect(x + w - 168, y + 3, 76, 20, RGB(185, 28, 28));

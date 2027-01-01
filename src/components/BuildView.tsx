@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { Download, Hammer, Play, RefreshCw } from 'lucide-react';
 import type { BuildResult, SystemInfo } from '../types';
 import { computeBudgetStatus, formatBytes, formatInt } from '../utils/aether';
+import { DownloadHelperBanner, type ActiveDownloadTarget } from './DownloadHelperBanner';
 
 interface BuildViewProps {
   info: SystemInfo | null;
@@ -18,6 +20,7 @@ export function BuildView({
   onBootBuilt,
 }: BuildViewProps) {
   const sections = info?.elfSections;
+  const [dlTarget, setDlTarget] = useState<ActiveDownloadTarget | null>(null);
 
   return (
     <div className="flex flex-col gap-6">
@@ -68,20 +71,45 @@ export function BuildView({
           <div className="flex items-center gap-3">
             <a
               href="/api/image?variant=built&download=1&gz=1"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#60a5fa] hover:text-[#93c5fd] transition-colors"
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() =>
+                setDlTarget({
+                  url: '/api/image?variant=built&download=1&gz=1',
+                  fileName: 'aether-x86-c700.img.gz',
+                })
+              }
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#60a5fa] hover:text-[#93c5fd] transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               .img.gz
             </a>
             <a
               href="/api/image?variant=built&download=1"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#94a3b8] hover:text-[#e6edf3] transition-colors"
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() =>
+                setDlTarget({
+                  url: '/api/image?variant=built&download=1',
+                  fileName: 'aether-x86-c700.img',
+                })
+              }
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#94a3b8] hover:text-[#e6edf3] transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               .img (34 MB)
             </a>
           </div>
         </div>
+        {dlTarget && (
+          <div className="px-5 py-3 border-b border-[#1e2633]">
+            <DownloadHelperBanner
+              compact
+              target={dlTarget}
+              onDismiss={() => setDlTarget(null)}
+            />
+          </div>
+        )}
 
         <div className="divide-y divide-[#1e2633]">
           {(info?.budgets ?? []).map((item) => {

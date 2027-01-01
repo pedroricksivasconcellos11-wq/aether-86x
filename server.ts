@@ -5,6 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
+import dns from 'node:dns/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -25,6 +26,18 @@ import {
   parseYouTubeSearchHtml,
   sanitizeAevBasename,
 } from './src/utils/youtube.ts';
+import {
+  GAME_PACKAGES,
+  findGameByFileName,
+} from './src/utils/gamesCatalog.ts';
+import {
+  extractReaderPage,
+  isFramingBlocked,
+  isPrivateOrLocalHostname,
+  isSafePublicHttpUrl,
+  parseDuckDuckGoHtml,
+} from './src/utils/browser.ts';
+import { createZipBuffer } from './src/utils/zip.ts';
 import type {
   AuditFinding,
   BinaryBudgetItem,
@@ -249,16 +262,16 @@ async function getSystemInfo(): Promise<SystemInfo> {
       maxBytes: 2048,
       sectors: Math.ceil(vbeBytes / 512),
       maxSectors: 4,
-      location: 'LBA 1900..1903',
+      location: 'LBA 2700..2703',
     },
     {
       id: 'kernel',
       name: 'kernel.bin',
       bytes: kernelBytes,
-      maxBytes: 393216,
+      maxBytes: 786432,
       sectors: Math.ceil(kernelBytes / 512),
-      maxSectors: 768,
-      location: 'LBA 1..768',
+      maxSectors: 1536,
+      location: 'LBA 1..1536 (0x00A00000)',
     },
   ];
 
@@ -595,6 +608,123 @@ async function startServer() {
     }
   });
 
+  // SSRF-safe public web fetch + HTML reader extractor for the multi-tab browser
+  const assertPublicDns = async (rawUrl: string): Promise<URL> => {
+    if (!isSafePublicHttpUrl(rawUrl)) {
+      throw new Error('URL bloqueada: apenas endereços HTTP/HTTPS públicos são permitidos no leitor web.');
+    }
+    const parsed = new URL(rawUrl);
+    const records = await dns.lookup(parsed.hostname, { all: true });
+    if (!records.length || records.some((r) => isPrivateOrLocalHostname(r.address))) {
+      throw new Error('Host resolve para endereço privado/local e foi bloqueado por segurança.');
+    }
+    return parsed;
+  };
+
+  app.get('/api/web/fetch', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim().slice(0, 500);
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Informe uma URL válida.' });
+      return;
+    }
+    try {
+      let currentUrl = rawUrl;
+      let resp: Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        await assertPublicDns(currentUrl);
+        resp = await fetch(currentUrl, {
+          redirect: 'manual',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+            'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+          },
+          signal: AbortSignal.timeout(9000),
+        });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get('location');
+          if (!loc) break;
+          currentUrl = new URL(loc, currentUrl).toString();
+          continue;
+        }
+        break;
+      }
+      if (!resp) {
+        res.status(502).json({ error: 'Nenhuma resposta do servidor remoto.' });
+        return;
+      }
+      const contentType = resp.headers.get('content-type') || 'text/html';
+      const xfo = resp.headers.get('x-frame-options');
+      const csp = resp.headers.get('content-security-policy');
+      const blocked = isFramingBlocked(xfo, csp);
+      const rawBuf = Buffer.from(await resp.arrayBuffer());
+      const clipped = rawBuf.length > 2 * 1024 * 1024 ? rawBuf.subarray(0, 2 * 1024 * 1024) : rawBuf;
+      const text = clipped.toString('utf8');
+      if (contentType.includes('html') || contentType.includes('xml')) {
+        const page = extractReaderPage(text, rawUrl, {
+          finalUrl: currentUrl,
+          status: resp.status,
+          contentType,
+          xFrameBlocked: blocked,
+        });
+        res.json({ ok: true, page });
+      } else {
+        res.json({
+          ok: true,
+          page: {
+            url: rawUrl,
+            finalUrl: currentUrl,
+            status: resp.status,
+            title: currentUrl,
+            description: `Conteúdo ${contentType}`,
+            contentType,
+            xFrameBlocked: blocked,
+            blocks: [{ kind: 'p', text: text.slice(0, 6000) }],
+            links: [],
+            images: [],
+          },
+        });
+      }
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Falha ao carregar página da web.',
+      });
+    }
+  });
+
+  // Real web search proxy (DuckDuckGo HTML lightweight parser)
+  app.get('/api/web/search', async (req, res) => {
+    const query = String(req.query.q || '').trim().slice(0, 140);
+    if (!query) {
+      res.json({ query: '', results: [] });
+      return;
+    }
+    try {
+      const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const resp = await fetch(searchUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!resp.ok) {
+        res.status(502).json({ error: `Busca web respondeu HTTP ${resp.status}.`, results: [] });
+        return;
+      }
+      const html = await resp.text();
+      const results = parseDuckDuckGoHtml(html, 12);
+      res.json({ query, results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Falha ao pesquisar na web.',
+        results: [],
+      });
+    }
+  });
+
   // FAT32 /VIDEOS AEV1 media management & real ffmpeg converter
   app.get('/api/videos', (_req, res) => {
     try {
@@ -616,8 +746,15 @@ async function startServer() {
       return;
     }
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
-    fs.createReadStream(target).pipe(res);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
+    res.download(target, name, (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Erro ao ler vídeo do disco.' });
+      }
+    });
   });
 
   app.post('/api/videos/demo', async (_req, res) => {
@@ -722,6 +859,7 @@ async function startServer() {
     const variant = req.query.variant === 'orig' ? 'orig' : 'built';
     const download = req.query.download === '1';
     const gz = req.query.gz === '1';
+    const zip = req.query.zip === '1';
     const imgPath = isUefi
       ? UEFI_IMG_PATH
       : variant === 'orig'
@@ -734,83 +872,208 @@ async function startServer() {
     }
 
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, X-Raw-Size');
+
+    const baseName = isUefi
+      ? 'aether-x86-uefi-gpt.img'
+      : variant === 'orig'
+        ? 'aether-x86-c700-orig.img'
+        : 'aether-x86-c700.img';
+    const cacheKey = isUefi ? 'uefi' : variant;
+    const rawStat = fs.statSync(imgPath);
+    res.setHeader('X-Raw-Size', String(rawStat.size));
+
+    const cacheDir = os.tmpdir();
+    const getOrBuildGzipFile = (): string => {
+      const cachePath = path.join(
+        cacheDir,
+        `aether-gz-${cacheKey}-${rawStat.size}-${Math.floor(rawStat.mtimeMs)}.img.gz`
+      );
+      if (fs.existsSync(cachePath)) return cachePath;
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      const gzBuf = zlib.gzipSync(fs.readFileSync(imgPath), { level: 6 });
+      fs.writeFileSync(tmpPath, gzBuf);
+      try {
+        fs.renameSync(tmpPath, cachePath);
+      } catch {
+        // another concurrent request may have written it
+      }
+      return fs.existsSync(cachePath) ? cachePath : tmpPath;
+    };
+
+    const getOrBuildZipFile = (): string => {
+      const cachePath = path.join(
+        cacheDir,
+        `aether-zip-${cacheKey}-${rawStat.size}-${Math.floor(rawStat.mtimeMs)}.zip`
+      );
+      if (fs.existsSync(cachePath)) return cachePath;
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      const zipBuf = createZipBuffer([{ name: baseName, data: fs.readFileSync(imgPath) }], 6);
+      fs.writeFileSync(tmpPath, zipBuf);
+      try {
+        fs.renameSync(tmpPath, cachePath);
+      } catch {
+        // another concurrent request may have written it
+      }
+      return fs.existsSync(cachePath) ? cachePath : tmpPath;
+    };
+
+    if (download && zip) {
+      try {
+        const zipPath = getOrBuildZipFile();
+        const zipStat = fs.statSync(zipPath);
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Length', zipStat.size);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.zip"`);
+        const rs = fs.createReadStream(zipPath);
+        rs.on('error', () => res.end());
+        rs.pipe(res);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao compactar imagem em ZIP.',
+        });
+      }
+      return;
+    }
 
     if (download && gz) {
-      const fileName = isUefi
-        ? 'aether-x86-uefi-gpt.img.gz'
-        : variant === 'orig'
-          ? 'aether-x86-c700-orig.img.gz'
-          : 'aether-x86-c700.img.gz';
-      res.setHeader('Content-Type', 'application/gzip');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      fs.createReadStream(imgPath).pipe(zlib.createGzip({ level: 6 })).pipe(res);
+      try {
+        const gzPath = getOrBuildGzipFile();
+        const gzStat = fs.statSync(gzPath);
+        // Use octet-stream + identity encoding so mobile browsers/proxies keep .img.gz intact
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Encoding', 'identity');
+        res.setHeader('Content-Length', gzStat.size);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.gz"`);
+        const rs = fs.createReadStream(gzPath);
+        rs.on('error', () => res.end());
+        rs.pipe(res);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao compactar imagem em GZ.',
+        });
+      }
       return;
     }
 
-    if (download) {
-      const fileName = isUefi
-        ? 'aether-x86-uefi-gpt.img'
-        : variant === 'orig'
-          ? 'aether-x86-c700-orig.img'
-          : 'aether-x86-c700.img';
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      fs.createReadStream(imgPath).pipe(res);
-      return;
-    }
-
-    // For in-browser v86 boot: transparently gzip so 34 MB sparse image transfers in ~250 KB
     const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (download) {
+      // Compress on the wire when client supports gzip so 34/36 MB images stay well under Cloud Run's 32 MiB limit
+      if (acceptEnc.includes('gzip')) {
+        try {
+          const gzPath = getOrBuildGzipFile();
+          const gzStat = fs.statSync(gzPath);
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', gzStat.size);
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Disposition', `attachment; filename="${baseName}"`);
+          const rs = fs.createReadStream(gzPath);
+          rs.on('error', () => res.end());
+          rs.pipe(res);
+          return;
+        } catch {
+          // Fall back to direct file download below
+        }
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.download(imgPath, baseName, (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).json({ error: 'Erro ao ler imagem do disco.' });
+        }
+      });
+      return;
+    }
+
+    // For in-browser v86 boot: serve cached gzip (~2.9 MB) when supported
     res.setHeader('Content-Type', 'application/octet-stream');
     if (acceptEnc.includes('gzip')) {
-      res.setHeader('Content-Encoding', 'gzip');
-      fs.createReadStream(imgPath).pipe(zlib.createGzip({ level: 1 })).pipe(res);
-    } else {
-      fs.createReadStream(imgPath).pipe(res);
+      try {
+        const gzPath = getOrBuildGzipFile();
+        const gzStat = fs.statSync(gzPath);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', gzStat.size);
+        res.setHeader('Vary', 'Accept-Encoding');
+        const rs = fs.createReadStream(gzPath);
+        rs.on('error', () => res.end());
+        rs.pipe(res);
+        return;
+      } catch {
+        // fallback to streaming raw below
+      }
     }
+    res.setHeader('Content-Length', rawStat.size);
+    const rs = fs.createReadStream(imgPath);
+    rs.on('error', () => res.end());
+    rs.pipe(res);
   });
 
-  app.get('/api/source/download', async (_req, res) => {
+  app.get('/api/source/download', (_req, res) => {
     const sourceFiles = listSourceFiles().map((f) => f.name);
     if (sourceFiles.length === 0) {
       res.status(404).json({ error: 'Arquivos de código-fonte não encontrados.' });
       return;
     }
 
-    const tmpZip = path.join(
-      os.tmpdir(),
-      `aether-x86-source-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`
-    );
-    const pyScript = [
-      'import os, sys, zipfile',
-      'src_dir, out_zip = sys.argv[1], sys.argv[2]',
-      'names = sys.argv[3:]',
-      'with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:',
-      '    for name in names:',
-      '        full = os.path.join(src_dir, name)',
-      '        if os.path.isfile(full):',
-      '            zf.write(full, os.path.join("aether-x86", name))',
-    ].join('\n');
-
     try {
-      await execFileAsync('python3', ['-c', pyScript, SRC_DIR, tmpZip, ...sourceFiles], {
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      const zipBuf = fs.readFileSync(tmpZip);
+      const entries: Array<{ name: string; data: Buffer }> = [];
+      for (const name of sourceFiles) {
+        const full = path.join(SRC_DIR, name);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          entries.push({ name: `aether-x86/${name}`, data: fs.readFileSync(full) });
+        }
+      }
+
+      const zipBuf = createZipBuffer(entries, 6);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
       res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', zipBuf.length);
       res.setHeader('Content-Disposition', 'attachment; filename="aether-x86-source.zip"');
       res.send(zipBuf);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Falha ao gerar arquivo ZIP do código-fonte.',
       });
-    } finally {
-      try {
-        fs.unlinkSync(tmpZip);
-      } catch {
-        // ignore
+    }
+  });
+
+  app.get('/api/export/aether-linux.zip', (_req, res) => {
+    const linuxDir = path.resolve(SRC_DIR, '..', 'aether-linux');
+    const files: Array<{ src: string; zipName: string }> = [
+      { src: 'build-aether-linux.sh', zipName: 'aether-linux/build-aether-linux.sh' },
+      { src: 'aether-exe-launch.sh', zipName: 'aether-linux/aether-exe-launch.sh' },
+      { src: 'Dockerfile', zipName: 'aether-linux/Dockerfile' },
+      { src: 'README.md', zipName: 'aether-linux/README.md' },
+      { src: 'github-workflow-build-iso.yml', zipName: '.github/workflows/build-aether-linux-iso.yml' },
+    ];
+    try {
+      const entries: Array<{ name: string; data: Buffer }> = [];
+      for (const f of files) {
+        const full = path.join(linuxDir, f.src);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          entries.push({ name: f.zipName, data: fs.readFileSync(full) });
+        }
       }
+      if (entries.length === 0) {
+        res.status(404).json({ error: 'Kit Aether Linux + Wine não encontrado no servidor.' });
+        return;
+      }
+      const zipBuf = createZipBuffer(entries, 6);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', zipBuf.length);
+      res.setHeader('Content-Disposition', 'attachment; filename="aether-linux-wine-kit.zip"');
+      res.send(zipBuf);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao gerar kit Aether Linux + Wine.',
+      });
     }
   });
 
@@ -828,7 +1091,7 @@ async function startServer() {
     }
   };
 
-  app.get('/ota/manifest.txt', (_req, res) => {
+  app.get('/ota/manifest.txt', (req, res) => {
     const kernelPath = path.join(SRC_DIR, 'kernel.bin');
     const apkgPath = path.join(SRC_DIR, 'apkg.bin');
     const kernelBuf = fs.existsSync(kernelPath) ? fs.readFileSync(kernelPath) : Buffer.alloc(0);
@@ -842,7 +1105,7 @@ async function startServer() {
       `VERSION=${ver.version}\n` +
       `BIN_URL=/ota/kernel.bin\n` +
       `APKG_URL=/ota/apkg.bin\n` +
-      `CHANGELOG=OTA dual (kernel + APKG) + AetherRAR + FAT32 + MiniJS v2\n` +
+      `CHANGELOG=v${ver.version}: Ethernet RJ-45 + Fotos/Webcam UVC + ELF64/64-bit LM + Navegador & YouTube Studio\n` +
       `CRC32=${kernelCrc}\n` +
       `APKG_CRC32=${apkgCrc}\n` +
       `SIZE=${kernelBuf.length}\n` +
@@ -852,10 +1115,13 @@ async function startServer() {
     res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', 'attachment; filename="manifest.txt"');
+    }
     res.send(body);
   });
 
-  app.get('/ota/kernel.bin', (_req, res) => {
+  app.get('/ota/kernel.bin', (req, res) => {
     const kernelPath = path.join(SRC_DIR, 'kernel.bin');
     if (!fs.existsSync(kernelPath)) {
       res.status(404).send('Kernel not found');
@@ -866,10 +1132,15 @@ async function startServer() {
     res.setHeader('Content-Length', stat.size);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    fs.createReadStream(kernelPath).pipe(res);
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', 'attachment; filename="kernel.bin"');
+    }
+    const rs = fs.createReadStream(kernelPath);
+    rs.on('error', () => res.end());
+    rs.pipe(res);
   });
 
-  app.get('/ota/apkg.bin', (_req, res) => {
+  app.get('/ota/apkg.bin', (req, res) => {
     const apkgPath = path.join(SRC_DIR, 'apkg.bin');
     if (!fs.existsSync(apkgPath)) {
       res.status(404).send('APKG not found');
@@ -880,7 +1151,12 @@ async function startServer() {
     res.setHeader('Content-Length', stat.size);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    fs.createReadStream(apkgPath).pipe(res);
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', 'attachment; filename="apkg.bin"');
+    }
+    const rs = fs.createReadStream(apkgPath);
+    rs.on('error', () => res.end());
+    rs.pipe(res);
   });
 
   app.get('/ota/ota_server.py', (_req, res) => {
@@ -916,7 +1192,7 @@ async function startServer() {
       `VERSION=${ver.version}\n` +
       `BIN_URL=kernel.bin\n` +
       `APKG_URL=apkg.bin\n` +
-      `CHANGELOG=OTA dual (kernel + APKG) + AetherRAR + FAT32 + MiniJS v2\n` +
+      `CHANGELOG=v${ver.version}: Ethernet RJ-45 + Fotos/Webcam UVC + ELF64/64-bit LM + Navegador & YouTube Studio\n` +
       `CRC32=${kernelCrc}\n` +
       `APKG_CRC32=${apkgCrc}\n` +
       `SIZE=${kernelBuf.length}\n` +
@@ -948,42 +1224,30 @@ async function startServer() {
       '  3. Ative Pages nas configuracoes e use:\r\n' +
       '     https://SEU-USUARIO.github.io/SEU-REPO/manifest.txt\r\n';
 
-    const tmpZip = path.join(
-      os.tmpdir(),
-      `aether-ota-kit-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`
-    );
-    const pyScript = [
-      'import sys, zipfile',
-      'out_zip, k, a, srv, uh, man, bat, rd = sys.argv[1:9]',
-      'with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:',
-      '    zf.write(k, "aether-ota/kernel.bin")',
-      '    zf.write(a, "aether-ota/apkg.bin")',
-      '    zf.write(srv, "aether-ota/ota_server.py")',
-      '    if uh: zf.write(uh, "aether-ota/updater.h")',
-      '    zf.writestr("aether-ota/manifest.txt", man)',
-      '    zf.writestr("aether-ota/INICIAR_WINDOWS.bat", bat)',
-      '    zf.writestr("aether-ota/LEIAME.txt", rd)',
-    ].join('\n');
-
     try {
-      await execFileAsync(
-        'python3',
-        ['-c', pyScript, tmpZip, kernelPath, apkgPath, serverPath, fs.existsSync(updaterHPath) ? updaterHPath : '', staticManifest, batContent, readme],
-        { maxBuffer: 2 * 1024 * 1024 }
+      const entries: Array<{ name: string; data: Buffer }> = [
+        { name: 'aether-ota/kernel.bin', data: kernelBuf },
+        { name: 'aether-ota/apkg.bin', data: apkgBuf },
+        { name: 'aether-ota/ota_server.py', data: fs.readFileSync(serverPath) },
+      ];
+      if (fs.existsSync(updaterHPath)) {
+        entries.push({ name: 'aether-ota/updater.h', data: fs.readFileSync(updaterHPath) });
+      }
+      entries.push(
+        { name: 'aether-ota/manifest.txt', data: Buffer.from(staticManifest, 'utf8') },
+        { name: 'aether-ota/INICIAR_WINDOWS.bat', data: Buffer.from(batContent, 'utf8') },
+        { name: 'aether-ota/LEIAME.txt', data: Buffer.from(readme, 'utf8') }
       );
-      const zipBuf = fs.readFileSync(tmpZip);
+      const zipBuf = createZipBuffer(entries, 6);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
       res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', zipBuf.length);
       res.setHeader('Content-Disposition', 'attachment; filename="aether-ota-kit.zip"');
       res.send(zipBuf);
     } catch (err) {
       res.status(500).send(err instanceof Error ? err.message : 'Failed to build OTA kit');
-    } finally {
-      try {
-        fs.unlinkSync(tmpZip);
-      } catch {
-        // ignore
-      }
     }
   });
 
@@ -1024,14 +1288,95 @@ async function startServer() {
       <div>Versao: <b>v${ver.version} (Build ${ver.code})</b></div>
     </div>
     <div>
-      <a class="btn btn-green" href="/ota/ota-kit.zip">Baixar Kit Servidor OTA Gratis (.zip)</a>
-      <a class="btn" href="/ota/manifest.txt">manifest.txt</a>
-      <a class="btn" href="/ota/kernel.bin">kernel.bin</a>
-      <a class="btn" href="/ota/apkg.bin">apkg.bin</a>
+      <a class="btn btn-green" href="/ota/ota-kit.zip" download="aether-ota-kit.zip">Baixar Kit Servidor OTA Gratis (.zip)</a>
+      <a class="btn" href="/ota/manifest.txt?download=1" download="manifest.txt">manifest.txt</a>
+      <a class="btn" href="/ota/kernel.bin?download=1" download="kernel.bin">kernel.bin</a>
+      <a class="btn" href="/ota/apkg.bin?download=1" download="apkg.bin">apkg.bin</a>
     </div>
   </div>
 </body>
 </html>`);
+  });
+
+  // =========================================================================
+  // OTA Status JSON + Real Downloadable Aether-x86 Games & Packages API
+  // =========================================================================
+  const buildOtaStatusPayload = () => {
+    const kernelPath = path.join(SRC_DIR, 'kernel.bin');
+    const apkgPath = path.join(SRC_DIR, 'apkg.bin');
+    const kernelBuf = fs.existsSync(kernelPath) ? fs.readFileSync(kernelPath) : Buffer.alloc(0);
+    const apkgBuf = fs.existsSync(apkgPath) ? fs.readFileSync(apkgPath) : Buffer.alloc(0);
+    const kernelCrc32 = (zlib.crc32(kernelBuf) >>> 0).toString(16).padStart(8, '0');
+    const apkgCrc32 = (zlib.crc32(apkgBuf) >>> 0).toString(16).padStart(8, '0');
+    const ver = readUpdaterVersion();
+    const changelog = `v${ver.version}: Fix DOOM crash (8MB zone + setjmp) + Wi-Fi Atheros SREV/MAC + Kit Aether Linux + Wine`;
+    const manifestText =
+      `CODE=${ver.code}\n` +
+      `VERSION=${ver.version}\n` +
+      `BIN_URL=/ota/kernel.bin\n` +
+      `APKG_URL=/ota/apkg.bin\n` +
+      `CHANGELOG=${changelog}\n` +
+      `CRC32=${kernelCrc32}\n` +
+      `APKG_CRC32=${apkgCrc32}\n` +
+      `SIZE=${kernelBuf.length}\n` +
+      `APKG_SIZE=${apkgBuf.length}\n`;
+
+    return {
+      version: ver.version,
+      code: ver.code,
+      changelog,
+      kernelUrl: '/ota/kernel.bin',
+      apkgUrl: '/ota/apkg.bin',
+      kernelCrc32,
+      apkgCrc32,
+      kernelSize: kernelBuf.length,
+      apkgSize: apkgBuf.length,
+      manifestText,
+    };
+  };
+
+  app.get('/api/ota/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ota: buildOtaStatusPayload() });
+  });
+
+  app.get('/api/games', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const games = GAME_PACKAGES.map((pkg) => {
+      const fullPath = path.join(SRC_DIR, pkg.sourceDir, pkg.fileName);
+      if (!fs.existsSync(fullPath)) {
+        return { ...pkg, sizeBytes: 0, crc32: '00000000', available: false };
+      }
+      const buf = fs.readFileSync(fullPath);
+      const crc32 = (zlib.crc32(buf) >>> 0).toString(16).padStart(8, '0');
+      return { ...pkg, sizeBytes: buf.length, crc32, available: true };
+    });
+    res.json({ ok: true, games });
+  });
+
+  app.get('/api/games/download/:name', (req, res) => {
+    const rawName = String(req.params.name || '');
+    const pkg = findGameByFileName(rawName);
+    if (!pkg) {
+      res.status(404).json({ ok: false, error: 'Pacote de jogo não encontrado.' });
+      return;
+    }
+    const baseDir = path.resolve(SRC_DIR, pkg.sourceDir);
+    const targetPath = path.resolve(baseDir, pkg.fileName);
+    if (!targetPath.startsWith(baseDir + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ ok: false, error: 'Arquivo não disponível no servidor.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
+    res.download(targetPath, pkg.fileName, (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ ok: false, error: 'Erro ao ler pacote do disco.' });
+      }
+    });
   });
 
   // =========================================================================

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Hammer } from 'lucide-react';
+import { Hammer, LogIn, LogOut } from 'lucide-react';
 import type {
   AuditFinding,
   BuildResult,
@@ -9,22 +9,28 @@ import type {
   SystemInfo,
 } from './types';
 import { EmulatorView } from './components/EmulatorView';
+import { Cs16RunnerView } from './components/Cs16RunnerView';
+import { OtaGamesView } from './components/OtaGamesView';
 import { MultiplayerView } from './components/MultiplayerView';
 import { YouTubeBrowserView } from './components/YouTubeBrowserView';
 import { SourceStudioView } from './components/SourceStudioView';
 import { BuildView } from './components/BuildView';
 import { AuditView } from './components/AuditView';
+import { useFirebase } from './components/FirebaseProvider';
 
 const NAV_ITEMS: { id: StudioTab; label: string }[] = [
   { id: 'emulator', label: 'Emulador' },
+  { id: 'cs16', label: 'CS 1.6 Real' },
+  { id: 'ota', label: 'OTA & Jogos' },
   { id: 'multiplayer', label: 'Multiplayer' },
-  { id: 'youtube', label: 'YouTube' },
+  { id: 'youtube', label: 'Navegador' },
   { id: 'code', label: 'Código-fonte' },
   { id: 'build', label: 'Compilação' },
   { id: 'audit', label: 'Auditoria' },
 ];
 
 export default function App() {
+  const { user, authBusy, authError, clearAuthError, signInWithGoogle, signOutUser } = useFirebase();
   const [tab, setTab] = useState<StudioTab>('emulator');
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [files, setFiles] = useState<SourceFileMeta[]>([]);
@@ -162,16 +168,55 @@ export default function App() {
           })}
         </nav>
 
-        <button
-          type="button"
-          onClick={() => void handleBuild(false, tab === 'emulator')}
-          disabled={isBuilding}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#2563eb] text-white hover:bg-[#1d4ed8] transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Hammer className="w-3.5 h-3.5" />
-          {isBuilding ? 'Compilando...' : 'Compilar'}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {user ? (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() => void signOutUser()}
+              title={`Sair de ${user.email ?? 'conta'}`}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#2a3447] bg-[#111622] text-[#cbd5e1] hover:border-[#475569] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline max-w-[110px] truncate">
+                {user.displayName?.split(' ')[0] || 'Conta'}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() => void signInWithGoogle()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#2a3447] bg-[#111622] text-[#e6edf3] hover:border-[#3b82f6] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Entrar</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleBuild(false, tab === 'emulator')}
+            disabled={isBuilding}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#2563eb] text-white hover:bg-[#1d4ed8] transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Hammer className="w-3.5 h-3.5" />
+            {isBuilding ? 'Compilando...' : 'Compilar'}
+          </button>
+        </div>
       </header>
+
+      {authError && (
+        <div className="px-6 py-2 text-xs flex items-center justify-between border-b bg-[#450a0a]/60 border-[#7f1d1d]/60 text-[#fca5a5]">
+          <span>Falha no login Google: {authError}</span>
+          <button
+            type="button"
+            onClick={clearAuthError}
+            className="underline hover:opacity-80 cursor-pointer whitespace-nowrap"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {buildBanner && (
         <div
@@ -203,6 +248,10 @@ export default function App() {
             onOpenAudit={() => setTab('audit')}
           />
         )}
+
+        {tab === 'cs16' && <Cs16RunnerView />}
+
+        {tab === 'ota' && <OtaGamesView />}
 
         {tab === 'multiplayer' && <MultiplayerView />}
 

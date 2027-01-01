@@ -30,8 +30,10 @@ static void calibrate_mhz(void) {
     while (timer_get_ticks() == start_tick) cpu_pause();
     uint32_t t0 = timer_get_ticks();
     uint64_t c0 = cpu_rdtsc();
-    /* Measure over 10 ticks = 100 ms */
-    while ((timer_get_ticks() - t0) < 10) cpu_pause();
+    /* Measure over 100 ms (PIT_HZ / 10 ticks) */
+    uint32_t window = PIT_HZ / 10U;
+    if (window == 0U) window = 1U;
+    while ((timer_get_ticks() - t0) < window) cpu_pause();
     uint64_t c1 = cpu_rdtsc();
     uint32_t diff = (uint32_t)(c1 - c0);
     /* diff cycles in 100 ms => diff / 100000 = MHz */
@@ -62,9 +64,23 @@ void cpu_detect(void) {
         g_cpu.feat_edx = d;
     }
 
-    /* Extended CPUID brand string */
+    /* Extended CPUID leaf & 64-bit Long Mode detection */
     cpu_cpuid(0x80000000, &a, &b, &c, &d);
-    if (a >= 0x80000004) {
+    g_cpu.max_ext_leaf = a;
+    if (g_cpu.max_ext_leaf >= 0x80000001U) {
+        uint32_t ea, eb, ec, ed;
+        cpu_cpuid(0x80000001U, &ea, &eb, &ec, &ed);
+        g_cpu.ext_edx   = ed;
+        g_cpu.long_mode = (ed & (1U << 29)) != 0; /* x86-64 / AMD64 / Intel 64 */
+        g_cpu.nx_bit    = (ed & (1U << 20)) != 0;
+        g_cpu.pdpe1gb   = (ed & (1U << 26)) != 0;
+    }
+    g_cpu.sse41 = (g_cpu.feat_ecx & (1U << 19)) != 0;
+    g_cpu.sse42 = (g_cpu.feat_ecx & (1U << 20)) != 0;
+    g_cpu.aesni = (g_cpu.feat_ecx & (1U << 25)) != 0;
+    g_cpu.avx   = (g_cpu.feat_ecx & (1U << 28)) != 0;
+
+    if (g_cpu.max_ext_leaf >= 0x80000004U) {
         uint32_t *bp = (uint32_t *)g_cpu.brand;
         cpu_cpuid(0x80000002, &bp[0], &bp[1], &bp[2],  &bp[3]);
         cpu_cpuid(0x80000003, &bp[4], &bp[5], &bp[6],  &bp[7]);
@@ -156,7 +172,18 @@ void cpu_print_info(void) {
     if (g_cpu.feat_edx & (1U << 26)) vga_puts("SSE2 ");
     if (g_cpu.feat_ecx & (1U << 0))  vga_puts("SSE3 ");
     if (g_cpu.feat_edx & (1U << 28)) vga_puts("HTT ");
+    if (g_cpu.sse41)                 vga_puts("SSE4.1 ");
+    if (g_cpu.sse42)                 vga_puts("SSE4.2 ");
+    if (g_cpu.aesni)                 vga_puts("AES ");
+    if (g_cpu.avx)                   vga_puts("AVX ");
+    if (g_cpu.nx_bit)                vga_puts("NX ");
+    if (g_cpu.pdpe1gb)               vga_puts("1GB ");
+    if (g_cpu.long_mode)             vga_puts_color("LM(64-bit)", VGA_LIGHT_GREEN);
     vga_putc('\n');
+    vga_puts("Arquitetura: ");
+    vga_puts(g_cpu.long_mode
+             ? "x86-64 (64-bit pronto via BOOTX64.EFI / ELF64)\n"
+             : "x86 32-bit (IA32)\n");
 }
 
 void mem_print_map(void) {
@@ -186,5 +213,30 @@ void mem_print_map(void) {
             default: vga_puts("OUTRO"); break;
         }
         vga_putc('\n');
+    }
+}
+
+void cpu_enable_fpu(void) {
+    /* Enable x87 FPU when reported by CPUID.EDX bit 0 */
+    if (g_cpu.feat_edx & (1U << 0)) {
+        uint32_t cr0 = 0;
+        __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+        cr0 &= ~(1U << 2);  /* Clear EM (Emulation) */
+        cr0 &= ~(1U << 3);  /* Clear TS (Task Switched) */
+        cr0 |=  (1U << 1);  /* Set MP (Monitor Co-processor) */
+        cr0 |=  (1U << 5);  /* Set NE (Native FPU Error) */
+        __asm__ volatile ("mov %0, %%cr0" :: "r"(cr0));
+        __asm__ volatile ("fninit");
+        g_cpu.fpu_enabled = true;
+    }
+
+    /* Enable SSE/SSE2 FXSAVE/FXRSTOR when reported by CPUID.EDX bit 25 */
+    if (g_cpu.feat_edx & (1U << 25)) {
+        uint32_t cr4 = 0;
+        __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+        cr4 |= (1U << 9);   /* OSFXSR */
+        cr4 |= (1U << 10);  /* OSXMMEXCPT */
+        __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4));
+        g_cpu.sse_enabled = true;
     }
 }

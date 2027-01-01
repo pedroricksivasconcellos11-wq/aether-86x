@@ -1,0 +1,388 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Phase 3: Reusable Hardened Global Helpers ----
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 6 && code.matches('^[A-Z0-9]{4,6}$');
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'minhacontaparausar0@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ---- Phase 2: Validation Blueprints (Anti-Update-Gap) ----
+    function isValidOtaRelease(data) {
+      return data.keys().hasAll([
+          'releaseId', 'code', 'version', 'channel', 'changelog',
+          'kernelUrl', 'apkgUrl', 'kernelCrc32', 'apkgCrc32',
+          'kernelSize', 'apkgSize', 'isPublic', 'publishedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'releaseId', 'code', 'version', 'channel', 'changelog',
+          'kernelUrl', 'apkgUrl', 'kernelCrc32', 'apkgCrc32',
+          'kernelSize', 'apkgSize', 'isPublic', 'publishedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.releaseId is string && data.releaseId.size() >= 1 && data.releaseId.size() <= 64
+        && data.releaseId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.code is int && data.code >= 1 && data.code <= 999999
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 24
+        && data.version.matches('^[0-9]+(\\.[0-9]+){1,3}$')
+        && data.channel in ['stable', 'beta']
+        && data.changelog is string && data.changelog.size() >= 1 && data.changelog.size() <= 240
+        && data.kernelUrl is string && data.kernelUrl.size() >= 1 && data.kernelUrl.size() <= 200
+        && data.kernelUrl.matches('^(/|https://).+')
+        && data.apkgUrl is string && data.apkgUrl.size() >= 1 && data.apkgUrl.size() <= 200
+        && data.apkgUrl.matches('^(/|https://).+')
+        && data.kernelCrc32 is string && data.kernelCrc32.size() == 8 && data.kernelCrc32.matches('^[0-9a-fA-F]{8}$')
+        && data.apkgCrc32 is string && data.apkgCrc32.size() == 8 && data.apkgCrc32.matches('^[0-9a-fA-F]{8}$')
+        && data.kernelSize is int && data.kernelSize >= 0 && data.kernelSize <= 10485760
+        && data.apkgSize is int && data.apkgSize >= 0 && data.apkgSize <= 10485760
+        && data.isPublic is bool
+        && data.publishedBy is string && data.publishedBy.size() >= 1 && data.publishedBy.size() <= 128
+        && data.publishedBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGameCatalogItem(data) {
+      return data.keys().hasAll([
+          'title', 'category', 'repo', 'description', 'fileName',
+          'downloadUrl', 'sizeBytes', 'version', 'downloadsCount',
+          'isPublic', 'publishedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'category', 'repo', 'description', 'fileName',
+          'downloadUrl', 'sizeBytes', 'version', 'downloadsCount',
+          'isPublic', 'publishedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
+        && data.category in ['acao', 'arcade', 'multiplayer', 'pacote', 'utilitario']
+        && data.repo is string && data.repo.size() <= 120
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 240
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 40
+        && data.fileName.matches('^[A-Za-z0-9_.\\-]+$')
+        && data.downloadUrl is string && data.downloadUrl.size() >= 1 && data.downloadUrl.size() <= 200
+        && data.downloadUrl.matches('^/api/games/download/[A-Za-z0-9_.\\-]+$')
+        && data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 200000000
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 20
+        && data.downloadsCount is int && data.downloadsCount >= 0 && data.downloadsCount <= 100000000
+        && data.isPublic is bool
+        && data.publishedBy is string && data.publishedBy.size() >= 1 && data.publishedBy.size() <= 128
+        && data.publishedBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBoard(game, board) {
+      return board is list
+        && (
+          (game == 'tictactoe' && board.size() == 9 && board[0] is int && board[0] >= 0 && board[0] <= 2) ||
+          (game == 'connect4' && board.size() == 42 && board[0] is int && board[0] >= 0 && board[0] <= 2)
+        );
+    }
+
+    function isValidMpRoom(data) {
+      return data.keys().hasAll([
+          'code', 'game', 'status', 'isPublic', 'ownerUid',
+          'seat1Uid', 'seat1Name', 'seat1Score',
+          'seat2Uid', 'seat2Name', 'seat2Score',
+          'turn', 'winner', 'board', 'note', 'seq',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'game', 'status', 'isPublic', 'ownerUid',
+          'seat1Uid', 'seat1Name', 'seat1Score',
+          'seat2Uid', 'seat2Name', 'seat2Score',
+          'turn', 'winner', 'board', 'note', 'seq',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidRoomCode(data.code)
+        && data.game in ['tictactoe', 'connect4']
+        && data.status in ['waiting', 'playing', 'finished']
+        && data.isPublic is bool
+        && isValidId(data.ownerUid)
+        && isValidId(data.seat1Uid)
+        && data.ownerUid == data.seat1Uid
+        && data.seat1Name is string && data.seat1Name.size() >= 1 && data.seat1Name.size() <= 20
+        && data.seat1Score is int && data.seat1Score >= 0 && data.seat1Score <= 9999
+        && data.seat2Uid is string && data.seat2Uid.size() <= 128 && data.seat2Uid.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.seat2Name is string && data.seat2Name.size() <= 20
+        && data.seat2Score is int && data.seat2Score >= 0 && data.seat2Score <= 9999
+        && data.turn is int && data.turn in [0, 1, 2]
+        && data.winner is int && data.winner in [0, 1, 2, 3]
+        && isValidBoard(data.game, data.board)
+        && data.note is string && data.note.size() <= 120
+        && data.seq is int && data.seq >= 1 && data.seq <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['roomCode', 'senderUid', 'senderName', 'seat', 'text', 'createdAt'])
+        && data.keys().hasOnly(['roomCode', 'senderUid', 'senderName', 'seat', 'text', 'createdAt'])
+        && isValidRoomCode(data.roomCode)
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 20
+        && data.seat is int && data.seat in [1, 2]
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLibraryItem(data) {
+      return data.keys().hasAll(['userId', 'gameId', 'title', 'fileName', 'downloadUrl', 'downloadedAt'])
+        && data.keys().hasOnly(['userId', 'gameId', 'title', 'fileName', 'downloadUrl', 'downloadedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.gameId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 40
+        && data.fileName.matches('^[A-Za-z0-9_.\\-]+$')
+        && data.downloadUrl is string && data.downloadUrl.size() >= 1 && data.downloadUrl.size() <= 200
+        && data.downloadUrl.matches('^/api/games/download/[A-Za-z0-9_.\\-]+$')
+        && data.downloadedAt is timestamp;
+    }
+
+    // ---- Collection 1: /admins/{uid} (read own only, client writes denied) ----
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && isOwner(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Collection 2: /ota_releases/{releaseId} (zero PII) ----
+    match /ota_releases/{releaseId} {
+      allow get: if isValidId(releaseId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(releaseId)
+        && isValidOtaRelease(incoming())
+        && incoming().releaseId == releaseId
+        && incoming().publishedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(releaseId)
+        && isValidOtaRelease(incoming())
+        && incoming().releaseId == existing().releaseId
+        && incoming().publishedBy == existing().publishedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'version', 'channel', 'changelog',
+          'kernelUrl', 'apkgUrl', 'kernelCrc32', 'apkgCrc32',
+          'kernelSize', 'apkgSize', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(releaseId);
+    }
+
+    // ---- Collection 3: /games_catalog/{gameId} (zero PII) ----
+    match /games_catalog/{gameId} {
+      allow get: if isValidId(gameId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(gameId)
+        && isValidGameCatalogItem(incoming())
+        && incoming().publishedBy == request.auth.uid
+        && incoming().downloadsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(gameId)
+        && isValidGameCatalogItem(incoming())
+        && incoming().publishedBy == existing().publishedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'category', 'repo', 'description', 'fileName',
+            'downloadUrl', 'sizeBytes', 'version', 'downloadsCount',
+            'isPublic', 'updatedAt'
+          ])) ||
+          (
+            existing().isPublic == true
+            && incoming().downloadsCount == existing().downloadsCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['downloadsCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(gameId);
+    }
+
+    // ---- Collection 4: /mp_rooms/{roomCode} (turn-based, zero PII) ----
+    match /mp_rooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode)
+        && (existing().isPublic == true || isOwner(existing().seat1Uid) || isOwner(existing().seat2Uid) || isAdmin());
+      allow list: if existing().isPublic == true || isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidMpRoom(incoming())
+        && incoming().code == roomCode
+        && incoming().ownerUid == request.auth.uid
+        && incoming().seat1Uid == request.auth.uid
+        && incoming().seat2Uid == ''
+        && incoming().seat2Name == ''
+        && incoming().seat1Score == 0
+        && incoming().seat2Score == 0
+        && incoming().status == 'waiting'
+        && incoming().turn == 1
+        && incoming().winner == 0
+        && incoming().seq == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidMpRoom(incoming())
+        && incoming().code == existing().code
+        && incoming().game == existing().game
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().seat1Uid == existing().seat1Uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().seq == existing().seq + 1
+        && (
+          isAdmin() ||
+          // Action: Join empty seat2
+          (
+            existing().status == 'waiting'
+            && existing().seat2Uid == ''
+            && request.auth.uid != existing().seat1Uid
+            && incoming().seat2Uid == request.auth.uid
+            && incoming().seat2Name.size() >= 1
+            && incoming().status == 'playing'
+            && incoming().turn == 1
+            && incoming().winner == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'seat2Uid', 'seat2Name', 'status', 'turn', 'winner', 'note', 'seq', 'updatedAt'
+            ])
+          ) ||
+          // Action: Make a move (strict turn alternation, score tied to winner, locked after finished)
+          (
+            existing().status == 'playing'
+            && (
+              (existing().turn == 1 && request.auth.uid == existing().seat1Uid) ||
+              (existing().turn == 2 && request.auth.uid == existing().seat2Uid)
+            )
+            && (
+              (
+                incoming().status == 'playing'
+                && incoming().winner == 0
+                && incoming().turn == (existing().turn == 1 ? 2 : 1)
+                && incoming().seat1Score == existing().seat1Score
+                && incoming().seat2Score == existing().seat2Score
+              ) ||
+              (
+                incoming().status == 'finished'
+                && (
+                  (incoming().winner == 1 && incoming().seat1Score == existing().seat1Score + 1 && incoming().seat2Score == existing().seat2Score) ||
+                  (incoming().winner == 2 && incoming().seat2Score == existing().seat2Score + 1 && incoming().seat1Score == existing().seat1Score) ||
+                  (incoming().winner == 3 && incoming().seat1Score == existing().seat1Score && incoming().seat2Score == existing().seat2Score)
+                )
+              )
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'board', 'turn', 'status', 'winner', 'seat1Score', 'seat2Score', 'note', 'seq', 'updatedAt'
+            ])
+          ) ||
+          // Action: Rematch after match finished
+          (
+            existing().status == 'finished'
+            && existing().seat2Uid != ''
+            && (request.auth.uid == existing().seat1Uid || request.auth.uid == existing().seat2Uid)
+            && incoming().status == 'playing'
+            && incoming().winner == 0
+            && incoming().turn in [1, 2]
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'board', 'turn', 'status', 'winner', 'note', 'seq', 'updatedAt'
+            ])
+          ) ||
+          // Action: Seat 2 leaves room
+          (
+            request.auth.uid == existing().seat2Uid
+            && existing().seat2Uid != ''
+            && incoming().seat2Uid == ''
+            && incoming().seat2Name == ''
+            && incoming().status == 'waiting'
+            && incoming().winner == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'seat2Uid', 'seat2Name', 'status', 'winner', 'note', 'seq', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && (isAdmin() || (request.auth.uid == existing().ownerUid && existing().status in ['waiting', 'finished']));
+
+      // ---- Subcollection: /mp_rooms/{roomCode}/messages/{msgId} (Master Gate) ----
+      match /messages/{msgId} {
+        function parentRoom() {
+          return get(/databases/$(database)/documents/mp_rooms/$(roomCode)).data;
+        }
+        function isRoomParticipant() {
+          return isSignedIn()
+            && exists(/databases/$(database)/documents/mp_rooms/$(roomCode))
+            && (request.auth.uid == parentRoom().seat1Uid || request.auth.uid == parentRoom().seat2Uid);
+        }
+
+        allow get: if isValidRoomCode(roomCode) && isValidId(msgId) && (isRoomParticipant() || isAdmin());
+        allow list: if isValidRoomCode(roomCode) && (isRoomParticipant() || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(msgId)
+          && isValidChatMessage(incoming())
+          && isRoomParticipant()
+          && incoming().roomCode == roomCode
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && (
+            (incoming().seat == 1 && request.auth.uid == parentRoom().seat1Uid) ||
+            (incoming().seat == 2 && request.auth.uid == parentRoom().seat2Uid)
+          );
+        allow update: if false;
+        allow delete: if isAdmin() && isValidRoomCode(roomCode) && isValidId(msgId);
+      }
+    }
+
+    // ---- Collection 5: /users/{userId}/library/{gameId} (Private Owner Only) ----
+    match /users/{userId}/library/{gameId} {
+      allow get: if isValidId(userId) && isValidId(gameId) && (isOwner(userId) || isAdmin());
+      allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidId(gameId)
+        && isOwner(userId)
+        && isValidLibraryItem(incoming())
+        && incoming().userId == userId
+        && incoming().gameId == gameId
+        && incoming().downloadedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidId(gameId)
+        && isOwner(userId)
+        && isValidLibraryItem(incoming())
+        && incoming().userId == existing().userId
+        && incoming().gameId == existing().gameId
+        && incoming().downloadedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'fileName', 'downloadUrl', 'downloadedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(gameId) && (isOwner(userId) || isAdmin());
+    }
+  }
+}

@@ -6,7 +6,7 @@
 
 #include "types.h"
 
-#define PIT_HZ 100
+#define PIT_HZ 500
 
 typedef struct {
     uint8_t sec;

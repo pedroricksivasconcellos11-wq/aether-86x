@@ -1,0 +1,465 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "Admin Record",
+      "description": "Trusted administrator lookup document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was recorded."
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "OtaRelease": {
+      "title": "OTA Release",
+      "description": "Metadata for an Aether-x86 Over-The-Air firmware/kernel/APKG release.",
+      "type": "object",
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique release identifier."
+        },
+        "code": {
+          "type": "integer",
+          "description": "Monotonic numeric build code."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[0-9]+(\\.[0-9]+){1,3}$",
+          "description": "Semantic version string (e.g. 3.14.0)."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["stable", "beta"],
+          "description": "Release channel."
+        },
+        "changelog": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Short human-readable summary of changes."
+        },
+        "kernelUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(/|https://).+",
+          "description": "Download URL or relative path for kernel.bin."
+        },
+        "apkgUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(/|https://).+",
+          "description": "Download URL or relative path for apkg.bin."
+        },
+        "kernelCrc32": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 8,
+          "pattern": "^[0-9a-fA-F]{8}$",
+          "description": "8-char hex CRC32 checksum of kernel.bin."
+        },
+        "apkgCrc32": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 8,
+          "pattern": "^[0-9a-fA-F]{8}$",
+          "description": "8-char hex CRC32 checksum of apkg.bin."
+        },
+        "kernelSize": {
+          "type": "integer",
+          "description": "Kernel binary size in bytes."
+        },
+        "apkgSize": {
+          "type": "integer",
+          "description": "APKG bundle size in bytes."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this release is visible to all users."
+        },
+        "publishedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who published the release."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "releaseId",
+        "code",
+        "version",
+        "channel",
+        "changelog",
+        "kernelUrl",
+        "apkgUrl",
+        "kernelCrc32",
+        "apkgCrc32",
+        "kernelSize",
+        "apkgSize",
+        "isPublic",
+        "publishedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GameCatalogItem": {
+      "title": "Game Catalog Item",
+      "description": "Downloadable Aether-x86 game or app package listed in the Firebase store.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Display title."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["acao", "arcade", "multiplayer", "pacote", "utilitario"],
+          "description": "Catalog category."
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Source repository or attribution."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Short description of the game or package."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[A-Za-z0-9_.\\-]+$",
+          "description": "Downloadable binary filename."
+        },
+        "downloadUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^/api/games/download/[A-Za-z0-9_.\\-]+$",
+          "description": "Server download route for the game package."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "File size in bytes."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Package version string."
+        },
+        "downloadsCount": {
+          "type": "integer",
+          "description": "Total download counter incremented atomically."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this item is publicly listed."
+        },
+        "publishedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who published the item."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "title",
+        "category",
+        "repo",
+        "description",
+        "fileName",
+        "downloadUrl",
+        "sizeBytes",
+        "version",
+        "downloadsCount",
+        "isPublic",
+        "publishedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MpRoomDoc": {
+      "title": "Multiplayer Room",
+      "description": "Turn-based multiplayer room synchronized across browsers via Firestore.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{4,6}$",
+          "description": "Uppercase room code."
+        },
+        "game": {
+          "type": "string",
+          "enum": ["tictactoe", "connect4"],
+          "description": "Perfect-information turn-based game synced via Firestore."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"],
+          "description": "Match lifecycle state."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the room appears in the public lobby."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Room creator UID (same as seat1Uid)."
+        },
+        "seat1Uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Player 1 UID."
+        },
+        "seat1Name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Player 1 display nickname (non-PII)."
+        },
+        "seat1Score": {
+          "type": "integer",
+          "description": "Player 1 win count."
+        },
+        "seat2Uid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Player 2 UID or empty string while waiting."
+        },
+        "seat2Name": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 20,
+          "description": "Player 2 display nickname."
+        },
+        "seat2Score": {
+          "type": "integer",
+          "description": "Player 2 win count."
+        },
+        "turn": {
+          "type": "integer",
+          "description": "Current player turn (0, 1, or 2)."
+        },
+        "winner": {
+          "type": "integer",
+          "description": "0 none, 1 P1, 2 P2, 3 draw."
+        },
+        "board": {
+          "type": "array",
+          "description": "Flat board array (9 ints for TicTacToe, 42 ints for Connect Four)."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Latest match status message."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic state sequence number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "code",
+        "game",
+        "status",
+        "isPublic",
+        "ownerUid",
+        "seat1Uid",
+        "seat1Name",
+        "seat1Score",
+        "seat2Uid",
+        "seat2Name",
+        "seat2Score",
+        "turn",
+        "winner",
+        "board",
+        "note",
+        "seq",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MpChatMessageDoc": {
+      "title": "Multiplayer Chat Message",
+      "description": "Immutable chat message scoped to an active multiplayer room.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{4,6}$",
+          "description": "Parent room code."
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Author UID."
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Author nickname (non-PII)."
+        },
+        "seat": {
+          "type": "integer",
+          "description": "Player seat (1 or 2)."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Sanitized chat text."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["roomCode", "senderUid", "senderName", "seat", "text", "createdAt"]
+    },
+    "UserLibraryItem": {
+      "title": "User Library Item",
+      "description": "Private per-user record of downloaded or saved Aether-x86 games.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced catalog game ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Game display title."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[A-Za-z0-9_.\\-]+$",
+          "description": "Game binary filename."
+        },
+        "downloadUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^/api/games/download/[A-Za-z0-9_.\\-]+$",
+          "description": "Relative download URL."
+        },
+        "downloadedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest save or download."
+        }
+      },
+      "required": ["userId", "gameId", "title", "fileName", "downloadUrl", "downloadedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role documents checked via exists() in security rules."
+    },
+    "/ota_releases/{releaseId}": {
+      "schema": { "$ref": "#/entities/OtaRelease" },
+      "description": "Public OTA release metadata (kernel/APKG URLs, CRC32, changelog). Admin writes only."
+    },
+    "/games_catalog/{gameId}": {
+      "schema": { "$ref": "#/entities/GameCatalogItem" },
+      "description": "Public catalog of downloadable Aether-x86 games. Admin creates/deletes; verified users may increment downloadsCount by +1."
+    },
+    "/mp_rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/MpRoomDoc" },
+      "description": "Public lobby of turn-based multiplayer rooms (TicTacToe, Connect Four) synced in real time."
+    },
+    "/mp_rooms/{roomCode}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/MpChatMessageDoc" },
+      "description": "Chat messages scoped strictly to participants of the parent room."
+    },
+    "/users/{userId}/library/{gameId}": {
+      "schema": { "$ref": "#/entities/UserLibraryItem" },
+      "description": "Private saved/downloaded game library isolated per user."
+    }
+  }
+}

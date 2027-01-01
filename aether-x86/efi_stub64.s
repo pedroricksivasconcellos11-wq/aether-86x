@@ -4,7 +4,7 @@
  */
 .set TRAMP_BASE,   0x00007C00
 .set PARAMS_BASE,  0x00007B00
-.set KERNEL_ADDR,  0x00010000
+.set KERNEL_ADDR,  0x00A00000
 .set APKG_ADDR,    0x00880000
 
 #define PADDR(sym) (TRAMP_BASE + ((sym) - efi_tramp_start))

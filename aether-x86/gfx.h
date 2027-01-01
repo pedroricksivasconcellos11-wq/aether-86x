@@ -58,9 +58,13 @@ void gfx_draw_text_shadow(int x, int y, const char *s, uint32_t fg, uint32_t sha
 void gfx_draw_text_bg(int x, int y, const char *s, uint32_t fg, uint32_t bg);
 void gfx_draw_text_scale(int x, int y, const char *s, uint32_t fg, int scale);
 void gfx_draw_text_bold(int x, int y, const char *s, uint32_t fg);
+void gfx_blit_rgba32_2x(int dx, int dy, const uint8_t *rgba, int w, int h);
 
 /* Present backbuffer & hardware-smooth mouse cursor overlay */
+void gfx_set_cursor_hidden(bool hidden);
+bool gfx_is_cursor_hidden(void);
 void gfx_present_full(int cursor_x, int cursor_y, cursor_style_t style);
+void gfx_present_rect(int x, int y, int w, int h, int cursor_x, int cursor_y, cursor_style_t style);
 void gfx_update_cursor_only(int old_x, int old_y, int new_x, int new_y, cursor_style_t style);
 
 #endif

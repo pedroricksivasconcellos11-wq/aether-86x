@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "kheap.h"
 #include "hda.h"
+#include "usb_net.h"
 #include "gui.h"
 
 #define AEX_MAGIC        0x31584541U /* "AEX1" */
@@ -31,10 +32,11 @@
 #define AEX_BSS_PAD      0x00010000U /* 64 KB zero-cleared .bss/stack headroom */
 
 #define APKG_MAGIC       0x474B5041U /* "APKG" */
-#define APKG_BOOT_LBA    800U        /* LBA 800..1823 (up to 512 KB before VBE LBA 1900) */
+#define APKG_BOOT_LBA    1600U        /* LBA 800..1823 (up to 512 KB before VBE LBA 1900) */
 #define APKG_BOOT_ADDR   0x00880000U /* 8.5 MB physical staging (below PageDir 0x00900000) */
 #define APKG_MAX_BYTES   0x00080000U /* 512 KB cap for BIOS boot bundle */
-#define APKG_MAX_ENTRIES 14
+#define APKG_MAX_ENTRIES 32
+#define APKG_FLAG_DEFLATE 1U
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;       /* AEX_MAGIC */
@@ -53,8 +55,9 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     char     name[16];    /* Uppercase 8.3 name e.g. "CALC.AEX" */
     uint32_t offset;      /* Byte offset from start of APKG buffer */
-    uint32_t size;        /* Byte length of .AEX payload */
-    uint32_t reserved[2];
+    uint32_t size;        /* Uncompressed byte length of .AEX payload */
+    uint32_t comp_size;   /* Compressed byte length when APKG_FLAG_DEFLATE is set */
+    uint32_t flags;       /* APKG_FLAG_* bitmask */
 } apkg_entry_t;
 
 typedef struct __attribute__((packed)) {
@@ -229,6 +232,62 @@ typedef struct {
     bool        (*net_tcp_is_open)(void);
     void        (*net_poll)(void);
     const char *(*net_get_last_tcp_err)(void);
+
+    /* Bare-metal UDP P2P Sockets (serverless LAN multiplayer) */
+    bool        (*net_udp_bind)(uint16_t port);
+    void        (*net_udp_unbind)(void);
+    bool        (*net_udp_send)(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                                const void *data, uint16_t len, bool broadcast);
+    int         (*net_udp_recv)(uint32_t *out_src_ip, uint16_t *out_src_port,
+                                uint8_t *out_buf, uint16_t max_len);
+
+    /* Audio Noise Burst (appended for ARCADE.AEX DOOM SFX) */
+    void        (*hda_play_noise)(uint32_t duration_ms);
+
+    /* Fast RGBA32 2x Blitter (appended for real DOOM.AEX) */
+    void        (*gfx_blit_rgba32_2x)(int dx, int dy, const uint8_t *rgba, int w, int h);
+
+    /* Responsive Keyboard Typematic Controls & Telemetry */
+    void        (*kbd_set_repeat_preset)(int level);
+    int         (*kbd_get_repeat_preset)(void);
+    const char *(*kbd_get_repeat_name)(void);
+    uint32_t    (*kbd_get_event_count)(void);
+
+    /* Alpha Graphics, Aero Glass & Extended String/Checksum Library */
+    void        (*gfx_putpixel_alpha)(int x, int y, uint32_t rgb, uint8_t alpha);
+    void        (*gfx_fill_rect_alpha)(int x, int y, int w, int h, uint32_t rgb, uint8_t alpha);
+    void        (*gfx_fill_circle_alpha)(int cx, int cy, int r, uint32_t rgb, uint8_t alpha);
+    void        (*gfx_fill_rounded_rect_alpha)(int x, int y, int w, int h, int r, uint32_t rgb, uint8_t alpha);
+    void        (*gfx_draw_shadow_box)(int x, int y, int w, int h);
+    void        (*gfx_draw_shadow_soft)(int x, int y, int w, int h);
+    void        (*gfx_draw_aero_glass)(int x, int y, int w, int h, uint32_t tint_rgb, uint8_t alpha, bool active);
+    void        (*gfx_draw_text_shadow)(int x, int y, const char *s, uint32_t fg, uint32_t shadow);
+    void        (*gfx_draw_text_bg)(int x, int y, const char *s, uint32_t fg, uint32_t bg);
+    char        (*k_toupper)(char c);
+    uint32_t    (*k_atoh)(const char *s);
+    bool        (*k_parse_ip)(const char *s, uint32_t *out_ip);
+    void        (*k_format_mac)(const uint8_t mac[6], char *buf);
+    uint32_t    (*k_fnv1a)(const void *data, size_t len);
+    uint32_t    (*k_crc32)(const void *data, size_t len);
+
+    /* External PCM audio streamer (e.g. PureDOOM 11025 Hz stereo SFX) */
+    void        (*hda_mix_pcm_11k)(const int16_t *stereo_frames, uint32_t frame_count);
+
+    /* Pointer lock & cursor hide for 3D/FPS games */
+    void        (*mouse_set_pointer_lock)(bool locked, int lock_x, int lock_y);
+    bool        (*mouse_is_pointer_lock)(void);
+    void        (*gfx_set_cursor_hidden)(bool hidden);
+    bool        (*gfx_is_cursor_hidden)(void);
+
+    /* Bare-metal FTP client (PASV/EPSV LIST + RETR for phone/PC LAN servers) */
+    bool        (*net_ftp_fetch)(const char *url, uint8_t *out_buf, uint32_t max_len,
+                                 uint32_t *out_len, bool *out_is_dir, bool force_list, bool verbose);
+
+    /* USB Video Class (UVC 1.0/1.1) Webcam Driver */
+    const usb_cam_info_t *(*usb_cam_get_info)(void);
+    bool        (*usb_cam_start)(void);
+    int         (*usb_cam_read_frame)(uint8_t *out_buf, uint32_t max_len, uint32_t *out_len);
+    void        (*usb_cam_stop)(void);
 } aex_api_t;
 
 enum {

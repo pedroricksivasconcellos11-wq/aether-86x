@@ -23,6 +23,19 @@ static uint32_t *g_pd         = (uint32_t *)(uintptr_t)PAGE_DIR_PHYS;
 static uint32_t  g_pt_used    = 0;
 static uint32_t  g_mapped_pg  = 0;
 static bool      g_enabled    = false;
+static bool      g_pat_wc     = false;
+
+static void init_pat_wc(void) {
+    g_pat_wc = false;
+    /* CPUID leaf 1 EDX bit 16 = PAT supported */
+    if ((cpu_get_info()->feat_edx & (1U << 16)) == 0U) return;
+    uint32_t lo = 0, hi = 0;
+    cpu_rdmsr(0x277U, &lo, &hi);
+    /* Set PA4 (bits 2:0 of hi = PTE PAT=1, PCD=0, PWT=0 -> PAGE_PAT) to 0x01 (WC) */
+    hi = (hi & ~0x07U) | 0x01U;
+    cpu_wrmsr(0x277U, lo, hi);
+    g_pat_wc = true;
+}
 
 static uint32_t *alloc_pt(void) {
     if (g_pt_used >= PAGE_TABLE_POOL) return NULL;
@@ -62,6 +75,7 @@ bool paging_init(void) {
     g_pt_used   = 0;
     g_mapped_pg = 0;
     g_enabled   = false;
+    init_pat_wc();
 
     /* Identity-map contiguous low RAM up to 256 MB (leaves 63 page tables = 252 MB for MMIO/LFB) */
     uint32_t map_mb = cpu_get_info()->ram_contig_mb;
@@ -89,6 +103,10 @@ bool paging_init(void) {
 
 bool paging_is_enabled(void) {
     return g_enabled;
+}
+
+bool paging_has_pat_wc(void) {
+    return g_pat_wc;
 }
 
 bool paging_map_range(uint32_t virt, uint32_t phys, uint32_t size, uint32_t flags) {

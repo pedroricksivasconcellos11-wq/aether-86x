@@ -12,6 +12,12 @@ import {
 } from 'lucide-react';
 import type { ImageVariant, SystemInfo } from '../types';
 import { computeBudgetStatus, formatBytes, formatInt } from '../utils/aether';
+import {
+  getPointerLockUiState,
+  isPointerLockedToElement,
+  requestHostPointerLock,
+} from '../utils/pointerLock';
+import { DownloadHelperBanner, type ActiveDownloadTarget } from './DownloadHelperBanner';
 
 interface V86Instance {
   add_listener: (event: string, cb: (...args: unknown[]) => void) => void;
@@ -101,6 +107,12 @@ export function EmulatorView({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resolution, setResolution] = useState('80×25 texto');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [dlTarget, setDlTarget] = useState<ActiveDownloadTarget | null>(null);
+
+  const markDownload = useCallback((url: string, fileName: string) => {
+    setDlTarget({ url, fileName });
+  }, []);
 
   useEffect(() => {
     const handleResize = () => {
@@ -228,8 +240,21 @@ export function EmulatorView({
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
+    const onPointerLockChange = () => {
+      const host = screenRef.current || frameRef.current;
+      setIsPointerLocked(isPointerLockedToElement(document.pointerLockElement, host));
+    };
+    const onPointerLockError = () => {
+      setIsPointerLocked(false);
+    };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    document.addEventListener('pointerlockerror', onPointerLockError);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      document.removeEventListener('pointerlockerror', onPointerLockError);
+    };
   }, []);
 
   const handleTogglePause = () => {
@@ -267,13 +292,19 @@ export function EmulatorView({
   };
 
   const handleLockMouse = () => {
-    const emu = emuRef.current;
-    if (!emu) return;
-    try {
-      emu.lock_mouse();
-    } catch {
-      // pointer lock may be restricted inside sandboxed frames
+    if (isPointerLocked && typeof document.exitPointerLock === 'function') {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // ignore exit errors
+      }
+      return;
     }
+    const emu = emuRef.current;
+    void requestHostPointerLock(
+      screenRef.current,
+      emu ? () => emu.lock_mouse() : null
+    );
   };
 
   const handleScreenshot = () => {
@@ -371,16 +402,26 @@ export function EmulatorView({
             >
               Ctrl+Alt+Del
             </button>
-            <button
-              type="button"
-              onClick={handleLockMouse}
-              disabled={phase !== 'running'}
-              aria-label="Travar mouse no emulador"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#121721] border border-[#1e2633] text-[#e6edf3] hover:bg-[#1a2230] transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <MousePointer2 className="w-3.5 h-3.5" />
-              Mouse
-            </button>
+            {(() => {
+              const plUi = getPointerLockUiState(isPointerLocked, phase);
+              return (
+                <button
+                  type="button"
+                  onClick={handleLockMouse}
+                  disabled={phase !== 'running'}
+                  aria-label={plUi.ariaLabel}
+                  aria-pressed={plUi.active}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer ${
+                    plUi.active
+                      ? 'bg-[#16a34a] border-[#15803d] text-white hover:bg-[#15803d]'
+                      : 'bg-[#121721] border-[#1e2633] text-[#e6edf3] hover:bg-[#1a2230]'
+                  }`}
+                >
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                  {plUi.buttonLabel}
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={handleScreenshot}
@@ -435,7 +476,12 @@ export function EmulatorView({
                 </button>
                 <a
                   href="/api/image?variant=built&download=1"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#121721] border border-[#1e2633] text-[#e6edf3] hover:bg-[#1a2230] transition-colors"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() =>
+                    markDownload('/api/image?variant=built&download=1', 'aether-x86-c700.img')
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#121721] border border-[#1e2633] text-[#e6edf3] hover:bg-[#1a2230] transition-colors cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   Baixar .img (34 MB)
@@ -504,7 +550,7 @@ export function EmulatorView({
             <span aria-hidden="true">·</span>
             <span>{variant === 'orig' ? 'Imagem original (Google Drive)' : 'Imagem compilada localmente'}</span>
           </div>
-          <span>Clique na tela para usar o teclado · Esc libera o ponteiro</span>
+          <span>{getPointerLockUiState(isPointerLocked, phase).captionHint}</span>
         </div>
       </section>
 
@@ -578,7 +624,7 @@ export function EmulatorView({
               </div>
               <p className="text-xs text-[#94a3b8] leading-relaxed">
                 {kernelStatus.remainingBytes >= 0
-                  ? `Restam ${formatBytes(kernelStatus.remainingBytes)} antes do limite de 768 setores em boot.s.`
+                  ? `Restam ${formatBytes(kernelStatus.remainingBytes)} antes do limite de ${kernelBudget?.maxSectors ?? 1536} setores (${kernelBudget?.location ?? '0x00A00000'}).`
                   : `Excedeu o limite em ${formatBytes(Math.abs(kernelStatus.remainingBytes))}.`}
               </p>
               <button
@@ -596,47 +642,127 @@ export function EmulatorView({
 
         <div className="p-5 flex flex-col gap-2.5">
           <h2 className="text-sm font-semibold text-[#e6edf3]">Exportar imagem</h2>
+          <DownloadHelperBanner
+            compact
+            target={dlTarget}
+            onDismiss={() => setDlTarget(null)}
+          />
           <a
-            href={`/api/image?variant=${variant}&download=1&gz=1`}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#1a2230] border border-[#2a3446] text-[#e6edf3] hover:bg-[#232d3f] transition-colors"
+            href={`/api/image?variant=${variant}&download=1&zip=1`}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload(
+                `/api/image?variant=${variant}&download=1&zip=1`,
+                variant === 'orig' ? 'aether-x86-c700-orig.img.zip' : 'aether-x86-c700.img.zip'
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#2563eb] text-white hover:bg-[#1d4ed8] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            BIOS MBR .img.gz (~250 KB)
+            BIOS MBR .img.zip (~2.9 MB)
+          </a>
+          <a
+            href={`/api/image?variant=${variant}&download=1&gz=1`}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload(
+                `/api/image?variant=${variant}&download=1&gz=1`,
+                variant === 'orig' ? 'aether-x86-c700-orig.img.gz' : 'aether-x86-c700.img.gz'
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#1a2230] border border-[#2a3446] text-[#e6edf3] hover:bg-[#232d3f] transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            BIOS MBR .img.gz (~2.9 MB)
           </a>
           <a
             href={`/api/image?variant=${variant}&download=1`}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e2633] text-[#94a3b8] hover:text-[#e6edf3] hover:bg-[#1a2230] transition-colors"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload(
+                `/api/image?variant=${variant}&download=1`,
+                variant === 'orig' ? 'aether-x86-c700-orig.img' : 'aether-x86-c700.img'
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e2633] text-[#94a3b8] hover:text-[#e6edf3] hover:bg-[#1a2230] transition-colors cursor-pointer"
           >
             <TerminalSquare className="w-3.5 h-3.5" />
             BIOS MBR .img bruto (34 MB)
           </a>
           <a
-            href="/api/image?format=uefi&download=1&gz=1"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#172554] border border-[#2563eb] text-[#dbeafe] hover:bg-[#1e3a8a] transition-colors"
+            href="/api/image?format=uefi&download=1&zip=1"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload(
+                '/api/image?format=uefi&download=1&zip=1',
+                'aether-x86-uefi-gpt.img.zip'
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#172554] border border-[#2563eb] text-[#dbeafe] hover:bg-[#1e3a8a] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            UEFI GPT .img.gz (PC / TF74W)
+            UEFI GPT .img.zip (PC / TF74W)
+          </a>
+          <a
+            href="/api/image?format=uefi&download=1&gz=1"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload(
+                '/api/image?format=uefi&download=1&gz=1',
+                'aether-x86-uefi-gpt.img.gz'
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e3a8a]/60 text-[#93c5fd] hover:text-white hover:bg-[#172554] transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            UEFI GPT .img.gz (~2.9 MB)
           </a>
           <a
             href="/api/image?format=uefi&download=1"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e3a8a]/60 text-[#93c5fd] hover:text-white hover:bg-[#172554] transition-colors"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() =>
+              markDownload('/api/image?format=uefi&download=1', 'aether-x86-uefi-gpt.img')
+            }
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e3a8a]/60 text-[#93c5fd] hover:text-white hover:bg-[#172554] transition-colors cursor-pointer"
           >
             <TerminalSquare className="w-3.5 h-3.5" />
             UEFI GPT .img bruto (36 MB)
           </a>
           <a
             href="/api/source/download"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e2633] text-[#94a3b8] hover:text-[#e6edf3] hover:bg-[#1a2230] transition-colors"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => markDownload('/api/source/download', 'aether-x86-source.zip')}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-[#1e2633] text-[#94a3b8] hover:text-[#e6edf3] hover:bg-[#1a2230] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Baixar código-fonte (.zip)
           </a>
           <a
             href="/ota/ota-kit.zip"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#052e16] border border-[#15803d] text-[#86efac] hover:bg-[#14532d] transition-colors"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => markDownload('/ota/ota-kit.zip', 'aether-ota-kit.zip')}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#052e16] border border-[#15803d] text-[#86efac] hover:bg-[#14532d] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Baixar servidor OTA grátis (.zip)
+          </a>
+          <a
+            href="/api/export/aether-linux.zip"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => markDownload('/api/export/aether-linux.zip', 'aether-linux-wine-kit.zip')}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#3b0764] border border-[#9333ea] text-[#e9d5ff] hover:bg-[#581c87] transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Aether Linux + Wine (.exe + Wi-Fi)
           </a>
         </div>
 

@@ -1044,35 +1044,46 @@ async function startServer() {
   });
 
   app.get('/api/export/aether-linux.zip', (_req, res) => {
-    const linuxDir = path.resolve(SRC_DIR, '..', 'aether-linux');
+    const customDir = path.resolve(SRC_DIR, '..', 'aether-custom-os');
+    const wfPath = path.resolve(SRC_DIR, '..', '.github', 'workflows', 'build-aether-linux-iso.yml');
     const files: Array<{ src: string; zipName: string }> = [
-      { src: 'build-aether-linux.sh', zipName: 'aether-linux/build-aether-linux.sh' },
-      { src: 'aether-exe-launch.sh', zipName: 'aether-linux/aether-exe-launch.sh' },
-      { src: 'Dockerfile', zipName: 'aether-linux/Dockerfile' },
-      { src: 'README.md', zipName: 'aether-linux/README.md' },
-      { src: 'github-workflow-build-iso.yml', zipName: '.github/workflows/build-aether-linux-iso.yml' },
+      { src: 'aether-init.c', zipName: 'aether-custom-os/aether-init.c' },
+      { src: 'aether-desktop-fb.c', zipName: 'aether-custom-os/aether-desktop-fb.c' },
+      { src: 'aether-desktop-x11.c', zipName: 'aether-custom-os/aether-desktop-x11.c' },
+      { src: 'aether-session.sh', zipName: 'aether-custom-os/aether-session.sh' },
+      { src: 'aether-wifi-cli.sh', zipName: 'aether-custom-os/aether-wifi-cli.sh' },
+      { src: 'aether-exe-launch.sh', zipName: 'aether-custom-os/aether-exe-launch.sh' },
+      { src: 'build-aether-custom.sh', zipName: 'aether-custom-os/build-aether-custom.sh' },
+      { src: 'Dockerfile', zipName: 'aether-custom-os/Dockerfile' },
+      { src: 'README.md', zipName: 'aether-custom-os/README.md' },
     ];
     try {
       const entries: Array<{ name: string; data: Buffer }> = [];
       for (const f of files) {
-        const full = path.join(linuxDir, f.src);
+        const full = path.join(customDir, f.src);
         if (fs.existsSync(full) && fs.statSync(full).isFile()) {
           entries.push({ name: f.zipName, data: fs.readFileSync(full) });
         }
       }
+      if (fs.existsSync(wfPath)) {
+        entries.push({
+          name: '.github/workflows/build-aether-linux-iso.yml',
+          data: fs.readFileSync(wfPath),
+        });
+      }
       if (entries.length === 0) {
-        res.status(404).json({ error: 'Kit Aether Linux + Wine não encontrado no servidor.' });
+        res.status(404).json({ error: 'Kit Aether OS Custom v4.0 não encontrado no servidor.' });
         return;
       }
       const zipBuf = createZipBuffer(entries, 6);
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Length', zipBuf.length);
-      res.setHeader('Content-Disposition', 'attachment; filename="aether-linux-wine-kit.zip"');
+      res.setHeader('Content-Disposition', 'attachment; filename="aether-custom-v4-kit.zip"');
       res.send(zipBuf);
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Falha ao gerar kit Aether Linux + Wine.',
+        error: err instanceof Error ? err.message : 'Falha ao gerar kit Aether OS Custom v4.0.',
       });
     }
   });

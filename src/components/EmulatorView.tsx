@@ -758,11 +758,11 @@ export function EmulatorView({
             href="/api/export/aether-linux.zip"
             target="_blank"
             rel="noopener noreferrer"
-            onClick={() => markDownload('/api/export/aether-linux.zip', 'aether-linux-wine-kit.zip')}
+            onClick={() => markDownload('/api/export/aether-linux.zip', 'aether-custom-v4-kit.zip')}
             className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#3b0764] border border-[#9333ea] text-[#e9d5ff] hover:bg-[#581c87] transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Aether Linux + Wine (.exe + Wi-Fi)
+            Aether Custom v4.0 (Nosso OS + Wine)
           </a>
         </div>
 

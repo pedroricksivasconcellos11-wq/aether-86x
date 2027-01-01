@@ -1,11 +1,11 @@
-name: Build Aether Linux + Wine ISO
+name: Build Aether OS Custom v4.0 ISO
 
 on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
     paths:
-      - 'aether-linux/**'
+      - 'aether-custom-os/**'
       - '.github/workflows/build-aether-linux-iso.yml'
 
 permissions:
@@ -19,28 +19,28 @@ jobs:
       - name: Baixar codigo
         uses: actions/checkout@v7
 
-      - name: Compilar ISO em container Debian 12 oficial
+      - name: Compilar Aether OS Custom v4.0 (NOSSO init + NOSSO Aero 7 + Kernel Linux + Wine)
         run: |
           mkdir -p out
-          docker build -t aether-linux-builder ./aether-linux
-          docker run --rm --privileged -v "$(pwd)/out:/out" aether-linux-builder
+          docker build -t aether-custom-builder ./aether-custom-os
+          docker run --rm --privileged -v "$(pwd)/out:/out" aether-custom-builder
           ls -lh out/
 
       - name: Publicar ISO permanente em GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ISO="out/aether-linux-wine-amd64.iso"
+          ISO="out/aether-custom-v4-amd64.iso"
           if [ ! -f "$ISO" ]; then
             echo "ISO nao encontrada!"
             exit 1
           fi
-          gh release view aether-latest >/dev/null 2>&1 || \
-            gh release create aether-latest --title "Aether OS (Linux + Wine)" \
-              --notes "ISO bootavel BIOS + UEFI64 do seu Aether OS com Wine 32/64 e drivers Wi-Fi do Compaq C700."
+          gh release view aether-custom-v4 >/dev/null 2>&1 || \
+            gh release create aether-custom-v4 --title "Aether OS Custom v4.0 (Aero 7 + Kernel Linux + Wine)" \
+              --notes "Sistema proprio Aether OS (PID 1 e Aero 7 escritos por nos) com Kernel Linux, Wi-Fi do Compaq C700 e Wine. Zero Debian / Zero XFCE / Zero systemd."
           SIZE=$(stat -c%s "$ISO")
           if [ "$SIZE" -lt 2100000000 ]; then
-            gh release upload aether-latest "$ISO" --clobber
+            gh release upload aether-custom-v4 "$ISO" --clobber
           else
             echo "ISO maior que 2GB ($SIZE bytes); publicando apenas como Artifact."
           fi
@@ -48,6 +48,6 @@ jobs:
       - name: Publicar ISO como Artifact (backup)
         uses: actions/upload-artifact@v7
         with:
-          name: aether-linux-wine-amd64-iso
-          path: out/aether-linux-wine-amd64.iso
+          name: aether-custom-v4-amd64-iso
+          path: out/aether-custom-v4-amd64.iso
           retention-days: 30
